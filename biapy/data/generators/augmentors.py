@@ -846,6 +846,8 @@ def brightness(
     -------
     image : Numpy array
         Transformed image. E.g. ``(y, x, channels)`` for ``2D`` or ``(y, x, z, channels)`` for ``3D``.
+        Floating arrays may be modified in place (callers that need the original must copy first;
+        training generators already do).
 
     Examples
     --------
@@ -879,18 +881,18 @@ def brightness(
     if image.size == 0:
         return image
 
+    # _BIAPY_INPLACE_INTENSITY
+    # load_sample already copies each patch, so mutating floats in place is safe for training DA.
     delta = float(np.random.uniform(lo, hi))
-    out = image.copy()
-
-    if np.issubdtype(out.dtype, np.floating):
-        out += delta
-        return out
+    if np.issubdtype(image.dtype, np.floating):
+        image += delta
+        return image
 
     # integer dtype: add in float and clip back
-    info = np.iinfo(out.dtype)
-    tmp = out.astype(np.float32, copy=False) + delta
+    info = np.iinfo(image.dtype)
+    tmp = image.astype(np.float32, copy=False) + delta
     np.clip(tmp, info.min, info.max, out=tmp)
-    return tmp.astype(out.dtype, copy=False)
+    return tmp.astype(image.dtype, copy=False)
 
 
 def contrast(image: NDArray, contrast_factor: Tuple[float, float] = (0, 0)) -> NDArray:
@@ -909,6 +911,8 @@ def contrast(image: NDArray, contrast_factor: Tuple[float, float] = (0, 0)) -> N
     -------
     image : Numpy array
         Transformed image. E.g. ``(y, x, channels)`` for ``2D`` or ``(y, x, z, channels)`` for ``3D``.
+        Floating arrays may be modified in place (callers that need the original must copy first;
+        training generators already do).
 
     Examples
     --------
@@ -942,18 +946,18 @@ def contrast(image: NDArray, contrast_factor: Tuple[float, float] = (0, 0)) -> N
     if image.size == 0:
         return image
 
+    # _BIAPY_INPLACE_INTENSITY
+    # load_sample already copies each patch, so mutating floats in place is safe for training DA.
     scale = 1.0 + float(np.random.uniform(lo, hi))
-    out = image.copy()
-
-    if np.issubdtype(out.dtype, np.floating):
-        out *= scale
-        return out
+    if np.issubdtype(image.dtype, np.floating):
+        image *= scale
+        return image
 
     # integer dtype: multiply in float and clip back
-    info = np.iinfo(out.dtype)
-    tmp = out.astype(np.float32, copy=False) * scale
+    info = np.iinfo(image.dtype)
+    tmp = image.astype(np.float32, copy=False) * scale
     np.clip(tmp, info.min, info.max, out=tmp)
-    return tmp.astype(out.dtype, copy=False)
+    return tmp.astype(image.dtype, copy=False)
 
 
 def missing_sections(img: NDArray, iterations: Tuple[int, int] = (30, 40), channel_prob: float = 0.5) -> NDArray:
