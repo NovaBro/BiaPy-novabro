@@ -2321,7 +2321,8 @@ def affine_transform(
     always uses linear interpolation; ``mask``/``img`` use linear or nearest-neighbour depending on
     ``mask_type``/``img_type`` (``img_type`` may also be given per-channel). Flow vectors in
     ``heat`` are rotated and re-scaled for axis anisotropy (see :func:`rotate_flow_vectors` and
-    :func:`scale_flow_vectors`).
+    :func:`scale_flow_vectors`). Unit-scale exact 90° multiples on square in-plane shapes use
+    ``np.rot90`` instead of SciPy resampling.
 
     Parameters
     ----------
@@ -2380,6 +2381,30 @@ def affine_transform(
     # Identity short-circuit (nothing to resample).
     if abs(scale_xy - 1.0) <= 1e-3 and abs(scale_z - 1.0) <= 1e-3 and float(angle) % 360.0 == 0.0:
         return img if mask is None else (img, mask, heat)
+
+    # _BIAPY_FAST_ROT90
+    # Unit-scale exact 90° multiples on square YX: np.rot90 matches in-plane CCW without SciPy resample.
+    # Non-square in-plane must fall through — SciPy keeps shape via centre sampling; rot90 would swap axes.
+    if abs(float(scale_xy) - 1.0) <= 1e-3 and abs(float(scale_z) - 1.0) <= 1e-3:
+        ang = float(angle) % 360.0
+        nearest_k = int(round(ang / 90.0))
+        if abs(ang - 90.0 * nearest_k) <= 1e-6:
+            k = nearest_k % 4
+            if k != 0:
+                if is_3d:
+                    square_yx = img.shape[1] == img.shape[2]
+                    rot_axes = (1, 2)
+                else:
+                    square_yx = img.shape[0] == img.shape[1]
+                    rot_axes = (0, 1)
+                if square_yx:
+                    img = np.rot90(img, k=k, axes=rot_axes)
+                    if mask is not None:
+                        mask = np.rot90(mask, k=k, axes=rot_axes)
+                    if heat is not None:
+                        heat = np.rot90(heat, k=k, axes=rot_axes)
+                        heat = rotate_flow_vectors(heat, flow_heat, angle)
+                    return img if mask is None else (img, mask, heat)
 
     # Map "symmetric" to SciPy's "mirror" (as the rotation augmentor does).
     _mode = "mirror" if mode == "symmetric" else mode
