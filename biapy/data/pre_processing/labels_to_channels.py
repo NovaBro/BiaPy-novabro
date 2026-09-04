@@ -132,9 +132,9 @@ def labels_into_channels(
         or ("D" in mode)
     ):
         needs_props = True
+    # label, bbox, centroid (you didn't have intensity stats here)
+    props_tbl = regionprops_table(vol, properties=("label", "bbox", "centroid"))
     if needs_props:
-        # label, bbox, centroid (you didn't have intensity stats here)
-        props_tbl = regionprops_table(vol, properties=("label", "bbox", "centroid"))
         # Convenience view as list of labels
         instances = list(props_tbl["label"])
         instance_count = len(instances)
@@ -289,6 +289,7 @@ def labels_into_channels(
             cy_tab = props_tbl['centroid-1']
             cx_tab = props_tbl['centroid-2']
         else:
+            cz_tab = []
             cy_tab = props_tbl['centroid-0']
             cx_tab = props_tbl['centroid-1']
 
@@ -332,8 +333,9 @@ def labels_into_channels(
             db_channel[db_channel <= 0] = -dist_bg
             val_type = None
 
+        db_channel = edt.edt(vol, anisotropy=resolution, parallel=-1)
         if val_type is not None:
-            db_channel = edt.edt(vol, anisotropy=resolution, parallel=-1)
+            # db_channel = edt.edt(vol, anisotropy=resolution, parallel=-1)
             assert isinstance(db_channel, np.ndarray), "Expected db to be a numpy array"
 
         if val_type in ["norm", "discretize"]:
