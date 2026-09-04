@@ -27,11 +27,38 @@ from .detection import generate_ellipse_footprint
 
 
 __all__ = [
+    "instance_mask_dtype",
     "labels_into_channels",
     "norm_channel",
     "slice_from_props",
     "skeleton_main_branch",
 ]
+
+# Channels that require float storage (distance / flow / identity / rays / weights).
+_FLOAT_INSTANCE_CHANNELS = frozenset(
+    {"Dc", "Dn", "D", "Z", "V", "H", "R", "We", "Gv", "Gh", "Gz", "I"}
+)
+
+
+def instance_mask_dtype(mode: List[str], channel_extra_opts: Optional[Dict] = None):
+    """
+    Return the NumPy dtype for instance-channel masks given ``DATA_CHANNELS``.
+
+    Mirrors the allocation dtype used by :func:`labels_into_channels` so Zarr/H5
+    export and in-memory GT stay consistent.
+    """
+    channel_extra_opts = channel_extra_opts or {}
+    if any(ch in mode for ch in _FLOAT_INSTANCE_CHANNELS):
+        return np.float32
+    if "Db" in mode:
+        if channel_extra_opts.get("Db", {}).get("val_type", "norm") == "discretize":
+            return np.uint8
+        return np.float32
+    if "E_offset" in mode:
+        # Fixed dtype so every sample gets the same one, regardless of the source label file's own
+        # dtype/instance count (per-file dtypes broke torch.stack in collate on mixed batches).
+        return np.uint16
+    return np.uint8
 
 
 def labels_into_channels(
@@ -97,17 +124,7 @@ def labels_into_channels(
         else:
             c_number += 1
 
-    if any(x for x in ["Dc", "Dn", "D", "Z", "V", "H", "R", "We", "Gv", "Gh", "Gz", "I"] if x in mode):
-        dtype = np.float32
-    elif "Db" in mode:
-        dtype = np.uint8 if channel_extra_opts.get("Db", {}).get("val_type", "norm") == "discretize" else np.float32
-    elif "E_offset" in mode:
-        # Fixed dtype so every sample gets the same one, regardless of the source label file's own
-        # dtype/instance count (per-file dtypes broke torch.stack in collate on mixed batches).
-        dtype = np.uint16
-    else:
-        dtype = np.uint8
-        
+    dtype = instance_mask_dtype(mode, channel_extra_opts)
     new_mask = np.zeros(instance_labels.shape[:-1] + (c_number,), dtype=dtype)
     vol = instance_labels[..., 0]
 

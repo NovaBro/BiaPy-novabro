@@ -5,6 +5,7 @@ import zarr
 import numpy as np
 from yacs.config import CfgNode as CN
 from tqdm import tqdm
+from typing import List
 
 from biapy.utils.misc import is_main_process, get_rank, get_world_size, os_walk_clean
 from biapy.data.data_3D_manipulation import (
@@ -18,7 +19,10 @@ from biapy.data.data_3D_manipulation import (
 )
 from biapy.data.data_manipulation import read_img_as_ndarray, save_tif
 
-from .labels_to_channels import labels_into_channels
+from .labels_to_channels import (
+    labels_into_channels,
+    instance_mask_dtype
+)
 from .cellpose import cellpose_diameter_from_areas, cellpose_diameter_stats, save_cellpose_diameter_stats
 from .synapse import synapse_channel_creation
 
@@ -26,6 +30,15 @@ from .synapse import synapse_channel_creation
 __all__ = [
     "create_instance_channels",
 ]
+
+# Channels that cannot be computed correctly from independent Zarr/H5 patches.
+_CHUNKED_UNSUPPORTED_INSTANCE_CHANNELS = frozenset(
+    {"D", "Dc", "Dn", "Dv2", "R", "We", "H", "V", "Z", "Gv", "Gh", "Gz"}
+)
+
+def chunked_unsupported_instance_channels(mode: List[str]) -> List[str]:
+    """Return channels in ``mode`` that need full-volume (not patch-wise) Zarr export."""
+    return [ch for ch in mode if ch in _CHUNKED_UNSUPPORTED_INSTANCE_CHANNELS]
 
 
 def create_instance_channels(cfg: CN, data_type: str = "train"):
@@ -116,11 +129,9 @@ def create_instance_channels(cfg: CN, data_type: str = "train"):
     print("Creating Y_{} channels . . .".format(data_type))
     # Create the mask patch by patch (Zarr/H5)
     if working_with_zarr_h5_files and isinstance(Y, dict):
-        if "D" in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
-            dtype_str = "float32"
-            raise ValueError("Currently distance creation using Zarr by chunks is not implemented.")
-        else:
-            dtype_str = "uint8"
+        data_channels = list(cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS)
+        channel_extra_opts = cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS[0]
+        dtype_str = np.dtype(instance_mask_dtype(data_channels, channel_extra_opts)).name
 
         if cfg.PROBLEM.INSTANCE_SEG.TYPE == "synapses" and len(Y) > 0:
             synapse_channel_creation(
@@ -131,6 +142,13 @@ def create_instance_channels(cfg: CN, data_type: str = "train"):
                 channel_extra_opts=cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS[0],
             )
         else:  # regular instances, not synapses
+            unsupported = chunked_unsupported_instance_channels(data_channels)
+            if unsupported:
+                raise ValueError(
+                    "Currently distance/flow creation using Zarr by chunks is not implemented "
+                    "(channels: {}). Use full-volume instance-channel export (Stage 3) or a "
+                    "TIFF/non-chunked GT path.".format(unsupported)
+                )
             mask = None
             imgfile = None
             last_parallel_file = None
