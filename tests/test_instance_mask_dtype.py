@@ -1,6 +1,5 @@
 """Unit tests for instance-channel mask dtype selection (Stage 2 Zarr dtype fix)."""
 import numpy as np
-import pytest
 
 from biapy.data.pre_processing.labels_to_channels import (
     instance_mask_dtype,
@@ -48,15 +47,7 @@ def test_dtype_str_for_zarr_open():
     assert np.dtype(instance_mask_dtype(["F", "Dc", "Dn"], {})).name == "float32"
 
 
-def test_chunked_path_would_raise_for_fdcdn_not_fdb():
-    """Mirrors the create_instance_channels patch-loop guard."""
+def test_chunked_path_selects_fullvolume_for_fdcdn_not_fdb():
+    """FDb stays on the patch loop; FDcDn takes the full-volume branch."""
     assert not chunked_unsupported_instance_channels(["F", "Db"])
-
-    unsupported = chunked_unsupported_instance_channels(["F", "Dc", "Dn"])
-    with pytest.raises(ValueError, match=r"Zarr by chunks.*Dc.*Dn"):
-        if unsupported:
-            raise ValueError(
-                "Currently distance/flow creation using Zarr by chunks is not implemented "
-                "(channels: {}). Use full-volume instance-channel export (Stage 3) or a "
-                "TIFF/non-chunked GT path.".format(unsupported)
-            )
+    assert chunked_unsupported_instance_channels(["F", "Dc", "Dn"]) == ["Dc", "Dn"]
