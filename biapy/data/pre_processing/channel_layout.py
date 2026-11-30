@@ -45,10 +45,14 @@ def instance_channel_needs_regen(ch: str, channel_extra_opts: Dict = {}) -> bool
 
     Directional channels are always corrupted by warping; distance channels only when they keep
     absolute (unnormalized) values, since per-cell normalization makes them scale-invariant.
+    The tubed skeleton (``Sk``) must also be recomputed: a warped thin centreline is not the
+    skeleton of the warped mask (nnU-Net builds it after spatial augmentation).
     Everything else (binary masks, per-instance-normalized ``D``, embedding labels) warps safely.
     """
     opts = (channel_extra_opts or {}).get(ch, {})
     if ch in _DIRECTIONAL_CHANNELS:
+        return True
+    if ch == "Sk":
         return True
     if ch == "Db":
         return opts.get("val_type", "norm") in ("raw", "omnipose")

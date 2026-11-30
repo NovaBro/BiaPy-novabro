@@ -679,6 +679,14 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
                     mpos = sum(1 for k in range(col) if per[k]["type"] not in ("no_bin", "flow"))
                     self.regen_mask_map.append((mpos, col))
 
+            # Tubed skeleton ('Sk') is binary (mask group) but must be recomputed from augmented labels —
+            # same regeneration path as affinities.
+            if "Sk" in self.data_channels:
+                offsets = channel_physical_offsets(self.data_channels, self.channel_extra_opts)
+                col = offsets["Sk"]
+                mpos = sum(1 for k in range(col) if per[k]["type"] not in ("no_bin", "flow"))
+                self.regen_mask_map.append((mpos, col))
+
             # Position of the instance channel inside the split-off ``mask`` array (non-heat channels
             # before it), the counterpart of ``heat_cols`` for the label group.
             self.instance_mask_pos = None

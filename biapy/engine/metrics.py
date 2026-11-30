@@ -314,9 +314,9 @@ class multiple_metrics:
         self.out_channels = out_channels.copy() if out_channels is not None else [".",]*len(metric_names)
         if self.num_classes > 2:
             self.out_channels += ["class"]
-        # Ignore the weight extra channel and the virtual instance channel ('I' is dropped by the
+        # Ignore aux GT channels and the virtual instance channel ('I' is dropped by the
         # generator before the model, so it is never predicted nor scored).
-        self.out_channels = [x for x in self.out_channels if x not in ("We", "I")]
+        self.out_channels = [x for x in self.out_channels if x not in ("We", "I", "Sk")]
         self.channel_extra_opts = channel_extra_opts
         self.model_source = model_source
         self.ignore_index = ignore_index if ignore_index != -1 else None
@@ -760,6 +760,102 @@ class DiceLoss(nn.Module):
         
         # 5. Return loss (1 - Dice). Mean across remaining dimensions (Channels/Batches)
         return 1.0 - torch.mean(dice)
+
+
+class SoftSkeletonRecallLoss(nn.Module):
+    """
+    Soft skeleton recall loss (nnU-Net Skeleton-Recall / Kirchhoff et al.).
+
+    Compares a soft foreground prediction against a **hard** tubed-skeleton ground truth
+    (BiaPy channel ``Sk``). Unlike :class:`CLDiceComponentPenaltyLoss`, this does **not**
+    soft-skeletonize the prediction; the GT is already the skeleton mask.
+
+    Correspondence
+    --------------
+    Reimplementation of ``SoftSkeletonRecallLoss`` from Kirchhoff et al. / MIC-DKFZ
+    Skeleton-Recall (``nnunetv2/training/loss/dice.py``; local checkout under
+    ``Skeleton-Recall/``). Inline comments in :meth:`forward` map each step to that
+    upstream class. Intentional BiaPy adaptations:
+
+    * Binary ``C == 1`` sigmoid path for single-channel ``F``/``M`` heads (upstream
+      always uses softmax + drops background; caller typically passes ``(B, 1, ...)``).
+    * No one-hot ``scatter_`` / reshape of ``y`` (``Sk`` arrives as hard binary).
+    * No ``loss_mask`` / ignore-label path.
+    * No DDP ``AllGatherGrad`` when ``batch_dice=True``.
+    * Default ``batch_dice=True`` (upstream default is ``False``; matches local
+      :class:`DiceLoss`).
+
+    Parameters
+    ----------
+    smooth : float, optional
+        Laplace smoothing constant (default ``1.0``, matching nnU-Net Skeleton-Recall).
+
+    batch_dice : bool, optional
+        If ``True``, sum over the batch dimension as well as spatial axes before the
+        recall ratio (default ``True``, matching :class:`DiceLoss`).
+    """
+
+    def __init__(self, smooth: float = 1.0, batch_dice: bool = True):
+        super().__init__()
+        # Upstream: smooth: float = 1. — same Laplace constant.
+        self.smooth = smooth
+        # Upstream: batch_dice: bool = False — same reduction mechanism; BiaPy default
+        # True matches DiceLoss (upstream default is False).
+        self.batch_dice = batch_dice
+
+    def forward(self, y_pred: torch.Tensor, y_skel: torch.Tensor) -> torch.Tensor:
+        """
+        Parameters
+        ----------
+        y_pred : torch.Tensor
+            Logits, ``(B, C, ...)`` (2D or 3D). ``C == 1`` uses sigmoid; ``C > 1`` uses
+            softmax and drops channel 0 (background), matching nnU-Net.
+
+        y_skel : torch.Tensor
+            Hard binary tubed skeleton, same spatial shape as ``y_pred``. For ``C > 1``
+            must be one-hot (or already channel-aligned) so channel 0 can be dropped.
+
+        Returns
+        -------
+        torch.Tensor
+            Scalar ``-recall``.
+        """
+        # Turn logits into probabilities, then keep only foreground class(es).
+        # Skeleton recall measures "how much of the skeleton did the prediction cover?",
+        # so we need soft FG probs — not raw logits — and never score the background channel.
+        if y_pred.shape[1] == 1:
+            # Binary head (typical BiaPy F/M): one logit channel → P(foreground) via sigmoid.
+            # No background channel to strip; this is the path used by instance_seg.
+            y_pred = torch.sigmoid(y_pred)
+        else:
+            # Multi-class head: softmax over classes, then drop channel 0 (background).
+            # Why drop bg: skeleton voxels are foreground structure; including bg would
+            # dilute the recall with a class that has no skeleton target.
+            y_pred = torch.softmax(y_pred, dim=1)
+            y_pred = y_pred[:, 1:]
+            y_skel = y_skel[:, 1:]  # same: drop bg from the one-hot skeleton target
+
+        # Ensure float dtype for the multiply/sum below (Sk may arrive as int/bool).
+        y_skel = y_skel.float()
+
+        # Which dims to reduce over when computing intersection and skeleton mass.
+        # Start with all spatial axes (skip batch=0 and channel=1).
+        axes = list(range(2, y_pred.ndim))
+        if self.batch_dice:
+            # Also sum over the batch: one recall for the whole batch instead of
+            # per-sample recalls that are later averaged. Stabilizes sparse skeletons.
+            axes = [0] + axes
+
+        # Soft intersection: predicted FG probability on skeleton voxels only
+        # (y_skel is 0/1, so this is Σ p̂ over skeleton locations).
+        inter = torch.sum(y_pred * y_skel, dim=axes)
+        # Skeleton mass: number of skeleton voxels (Σ y_skel). Denominator of recall.
+        sum_skel = torch.sum(y_skel, dim=axes)
+        # Recall = (intersection + ε) / (|skeleton| + ε). smooth=ε avoids 0/0 on empty Sk.
+        rec = (inter + self.smooth) / (sum_skel + self.smooth)
+        # Minimize 1−recall by returning −recall (maximizing coverage of the skeleton).
+        return -torch.mean(rec)
+
 
 class DiceCELoss(nn.Module):
     """
@@ -1425,6 +1521,11 @@ class instance_segmentation_loss:
     The loss is configurable for various output channel combinations and can handle multi-class and 
     multi-head settings.
 
+    Auxiliary GT channels ``We`` (border weights) and ``Sk`` (tubed skeleton for Soft Skeleton Recall)
+    may appear in ``out_channels`` but are not predicted: they are filtered from the per-channel loop,
+    counted in ``gt_channels_expected``, and consumed separately (``We`` as a spatial weight map;
+    ``Sk`` as the target of :class:`SoftSkeletonRecallLoss` on the ``F`` or ``M`` prediction).
+
     Parameters
     ----------
     channel_weights : tuple of float, optional
@@ -1450,6 +1551,14 @@ class instance_segmentation_loss:
 
     ignore_index : int, optional
         Value to ignore in the loss calculation (default: -1).
+
+    skeleton_recall_weight : float, optional
+        Weight for the Soft Skeleton Recall term when ``Sk`` is present in ``out_channels``
+        (default ``1.0``). Ignored when ``Sk`` is absent.
+
+    skeleton_target_channel : str or None, optional
+        Predicted channel that Soft Skeleton Recall supervises (``"F"`` or ``"M"``).
+        When ``None``, prefers ``F`` then ``M``.
     """
 
     def __init__(
@@ -1466,6 +1575,8 @@ class instance_segmentation_loss:
         class_weights: List[float] = [],
         ignore_index: int = -1,
         device = None,
+        skeleton_recall_weight: float = 1.0,
+        skeleton_target_channel: Optional[str] = None,
     ):
         """
         Initialize the custom loss that mixed BCE and MSE depending on the ``out_channels`` variable.
@@ -1490,7 +1601,7 @@ class instance_segmentation_loss:
             When a separated class channel is expected in the predictions e.g. instances + classification in instance segmentation.
 
         out_channels : List of str, optional
-            Channels to operate with.
+            Channels to operate with. Auxiliary ``We`` / ``Sk`` may be listed but are not predicted.
 
         losses_to_use : list of str, optional
             List of loss functions to use for each output channel (e.g., ["ce", "bce", "mae"]).
@@ -1499,9 +1610,8 @@ class instance_segmentation_loss:
             Additional options for each output channel (e.g., {"B": {"mask_values": True}}).
 
         gt_channels_expected : int, optional
-            Number of channels expected in the ground truth (default: 1). This is used to check that the GT loaded has the
-            expected number of channels. If ``extra_weight_in_borders`` is ``True``, then 1 channel will be added to the expected
-            GT channels to account for the extra weight in borders channel.
+            Number of *predicted* GT channels expected (default: 1). One extra channel is added for
+            each auxiliary GT channel present (``We``, ``Sk``).
 
         class_rebalance: str, optional
             Whether to reweight classes or not. This only works if ``separated_class_channel`` is ``True``. 
@@ -1516,6 +1626,12 @@ class instance_segmentation_loss:
         
         device : Torch device, optional
             Using device. Most commonly "cpu" or "cuda" for GPU, but also potentially "mps".
+
+        skeleton_recall_weight : float, optional
+            Multiplier for :class:`SoftSkeletonRecallLoss` when ``Sk`` is in ``out_channels`` (default ``1.0``).
+
+        skeleton_target_channel : str or None, optional
+            Channel Soft Skeleton Recall supervises (``"F"`` or ``"M"``). ``None`` → prefer ``F``, else ``M``.
         """
         if separated_class_channel:
             if class_rebalance == "manual" and not class_weights:
@@ -1525,11 +1641,13 @@ class instance_segmentation_loss:
         self.class_rebalance_within_channels = class_rebalance_within_channels 
         self.separated_class_channel = separated_class_channel
         self.ndim = ndim
-        # 'I' is the virtual instance channel: the generator drops it before the model, so unlike 'We' it
-        # never reaches the loss and must not be counted in the expected GT channels either.
-        self.out_channels = [x for x in out_channels if x not in ("We", "I")]
-        self.extra_weight_in_borders = out_channels.count("We") > 0
-        self.gt_channels_expected = gt_channels_expected if not self.extra_weight_in_borders else gt_channels_expected + 1
+        # 'I' is virtual (dropped by the generator). 'We' and 'Sk' are auxiliary GT channels that reach
+        # the loss but are never predicted, so they are excluded from the per-channel loop.
+        self.aux_gt_channels = [c for c in out_channels if c in ("We", "Sk")]
+        self.out_channels = [x for x in out_channels if x not in ("We", "I", "Sk")]
+        self.extra_weight_in_borders = "We" in self.aux_gt_channels
+        self.use_skeleton_recall = "Sk" in self.aux_gt_channels
+        self.gt_channels_expected = gt_channels_expected + len(self.aux_gt_channels)
         self.channel_extra_opts = channel_extra_opts
         # Flows are stored as unit vectors and scaled at loss time (5x for Cellpose, 1x for Omnipose).
         self.flow_target_scale = flow_target_scale(channel_extra_opts)
@@ -1540,6 +1658,30 @@ class instance_segmentation_loss:
         self.losses_to_use = losses_to_use
         self.device = device if device is not None else torch.device("cpu")
         self.gamma = 0.5
+        self.skeleton_recall_weight = skeleton_recall_weight
+        self.skeleton_recall_loss = None
+        self.skeleton_target_channel = None
+        if self.use_skeleton_recall:
+            if skeleton_target_channel is not None:
+                if skeleton_target_channel not in self.out_channels:
+                    raise ValueError(
+                        "skeleton_target_channel {!r} is not among predicted channels {}. "
+                        "Set LOSS.SKELETON_RECALL.TARGET_CHANNEL to a channel present in "
+                        "PROBLEM.INSTANCE_SEG.DATA_CHANNELS (typically 'F' or 'M').".format(
+                            skeleton_target_channel, self.out_channels
+                        )
+                    )
+                self.skeleton_target_channel = skeleton_target_channel
+            elif "F" in self.out_channels:
+                self.skeleton_target_channel = "F"
+            elif "M" in self.out_channels:
+                self.skeleton_target_channel = "M"
+            else:
+                raise ValueError(
+                    "Skeleton Recall (channel 'Sk') requires a foreground probability map: include 'F' or 'M' "
+                    "in PROBLEM.INSTANCE_SEG.DATA_CHANNELS. Got predicted channels: {}".format(self.out_channels)
+                )
+            self.skeleton_recall_loss = SoftSkeletonRecallLoss()
 
         if self.class_rebalance == "manual":
             self.class_weights = torch.tensor(class_weights, device=device, dtype=torch.float32)
@@ -1548,6 +1690,9 @@ class instance_segmentation_loss:
             assert len(self.out_channels) == len(self.losses_to_use), "Length of out_channels and losses_to_use should be the same. Provided {} and {}".format(
                 self.out_channels, self.losses_to_use
             )
+
+        # Soft Dice for channels with losses_to_use[i] == "dice" (binary heads only).
+        self.dice_loss = DiceLoss(batch_dice=True) if "dice" in self.losses_to_use else None
 
         if self.separated_class_channel:
             self.class_channel_loss = torch.nn.CrossEntropyLoss(ignore_index=self.ignore_index, weight=self.class_weights, reduction="none")
@@ -1618,6 +1763,23 @@ class instance_segmentation_loss:
             return (y_true[:, db_offset : db_offset + 1] > 0).float()
         return None
 
+    def _aux_gt(self, y_true: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """
+        Slice trailing auxiliary GT channels (``We``, ``Sk``) by offset.
+
+        Assumes aux channels occupy the last ``len(self.aux_gt_channels)`` slots of
+        ``y_true`` in ``self.aux_gt_channels`` order (appended, not interleaved).
+
+        Returns
+        -------
+        dict
+            Maps channel name to a ``(B, ...)`` tensor (channel dim squeezed), matching
+            the historical ``y_true[:, -1]`` shape used for border weights.
+        """
+        n = len(self.aux_gt_channels)
+        base = y_true.shape[1] - n
+        return {name: y_true[:, base + i] for i, name in enumerate(self.aux_gt_channels)}
+
     def __call__(self, y_pred, y_true):
         """
         Calculate instance segmentation loss.
@@ -1651,9 +1813,9 @@ class instance_segmentation_loss:
             )
         )
 
-        w_borders = None
-        if self.extra_weight_in_borders:
-            w_borders = y_true[:, -1]
+        aux = self._aux_gt(y_true) if self.aux_gt_channels else {}
+        w_borders = aux.get("We")
+        y_skel = aux.get("Sk")
 
         if not isinstance(_y_pred, list):
             _y_pred = [_y_pred]
@@ -1719,6 +1881,15 @@ class instance_segmentation_loss:
 
                 if y_pred_slice.shape[-self.ndim :] != y_true_slice.shape[-self.ndim :]:
                     y_true_slice = scale_target(y_true_slice, y_pred_slice.shape[-self.ndim :])
+
+                # Soft Dice: global overlap on logits; skip per-pixel mask/weight path.
+                if self.losses_to_use[i] == "dice":
+                    assert self.dice_loss is not None
+                    channel_loss_val = self.dice_loss(
+                        y_pred_slice.float(), y_true_slice.float()
+                    )
+                    inter_output_loss += self.channel_weights[i] * channel_loss_val
+                    continue
 
                 # class-rebalance weight (per-pixel spatial map) for BCE only.
                 # CrossEntropyLoss.weight expects a 1-D (C,) per-class tensor, not a spatial
@@ -1792,6 +1963,21 @@ class instance_segmentation_loss:
 
                 channel_loss_val = loss_tensor.sum() / denom
                 inter_output_loss += self.channel_weights[i] * channel_loss_val
+
+            # Soft Skeleton Recall (aux GT channel 'Sk'): not a DATA_CHANNELS_LOSSES entry —
+            # added on top of the per-channel sum when 'Sk' was present in out_channels.
+            if self.use_skeleton_recall:
+                # Index of the predicted head to supervise (LOSS.SKELETON_RECALL.TARGET_CHANNEL: 'F' or 'M').
+                sk_idx = self.out_channels.index(self.skeleton_target_channel)
+                # Slice that single channel as logits (B, 1, ...) for SoftSkeletonRecallLoss's C==1 path.
+                pred_f = pd[:, sk_idx : sk_idx + 1]
+                # y_skel came from trailing aux GT (no channel dim); add one to match pred_f.
+                skel = y_skel.unsqueeze(1).float()
+                # Deep-supervision / stride mismatch: resize skeleton GT to the prediction spatial size.
+                if pred_f.shape[-self.ndim :] != skel.shape[-self.ndim :]:
+                    skel = scale_target(skel, pred_f.shape[-self.ndim :])
+                # Accumulate WEIGHT * SoftSkeletonRecallLoss(pred_f, skel) into this head's loss.
+                inter_output_loss += self.skeleton_recall_weight * self.skeleton_recall_loss(pred_f, skel)
             
             if self.separated_class_channel:
                 loss_tensor = self.class_channel_loss(_y_pred_class[idx], y_true[:, -1].type(torch.long))

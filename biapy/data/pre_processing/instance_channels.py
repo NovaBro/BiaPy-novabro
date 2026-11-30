@@ -300,6 +300,7 @@ def create_instance_channels(cfg: CN, data_type: str = "train"):
                     )
             else:
                 mask = None
+                fid_mask = None
                 imgfile = None
                 last_parallel_file = None
                 rank = get_rank()
@@ -357,8 +358,9 @@ def create_instance_channels(cfg: CN, data_type: str = "train"):
                     if mask is None or os.path.basename(Y[i]["filepath"]) != last_parallel_file:
                         last_parallel_file = os.path.basename(Y[i]["filepath"])
 
-                        if mask and isinstance(fid_mask, h5py.File):
+                        if fid_mask is not None and isinstance(fid_mask, h5py.File):
                             fid_mask.close()
+                            fid_mask = None
 
                         if path_to_gt_data:
                             imgfile, data = read_chunked_nested_data(Y[i]["filepath"], path_to_gt_data)
@@ -428,6 +430,10 @@ def create_instance_channels(cfg: CN, data_type: str = "train"):
 
                 if mask and isinstance(imgfile, h5py.File):
                     imgfile.close()
+
+                if fid_mask is not None and isinstance(fid_mask, h5py.File):
+                    fid_mask.close()
+                    fid_mask = None
 
                 if compute_diam and file_label_counts:
                     is_3d = cfg.PROBLEM.NDIM == "3D"

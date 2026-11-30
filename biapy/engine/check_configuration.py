@@ -108,14 +108,17 @@ def check_configuration(cfg, jobname, check_data_paths=True):
         instance_channels = [x for x in instance_channels if x != "I"]
 
         # 'I' never becomes an output channel, so it must not count towards the per-channel weights/losses.
-        channels_provided = len([x for x in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS if x != "I"])
+        # 'We' / 'Sk' are auxiliary GT channels (border weights / tubed skeleton) — same exclusion.
+        channels_provided = len(
+            [x for x in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS if x not in ("I", "We", "Sk")]
+        )
         if cfg.PROBLEM.INSTANCE_SEG.TYPE == "regular" and cfg.DATA.N_CLASSES > 2:
             channels_provided += 1
         
-        # 'I' (raw labels) and 'We' (weight map) are auxiliary channels appended by this function, so they
-        # must not count as "another representation" when it re-runs on an already-checked cfg (e.g. after
-        # loading a checkpoint).
-        _user_instance_channels = set(cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS) - {"I", "We"}
+        # 'I' (raw labels), 'We' (weight map) and 'Sk' (skeleton recall target) are auxiliary channels
+        # appended by this function, so they must not count as "another representation" when it re-runs
+        # on an already-checked cfg (e.g. after loading a checkpoint).
+        _user_instance_channels = set(cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS) - {"I", "We", "Sk"}
         if "E" in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
             assert _user_instance_channels == {"E"}, "'E' representation can only be used alone"
         if "A" in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
@@ -658,11 +661,27 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             if cfg.PROBLEM.INSTANCE_SEG.BORDER_EXTRA_WEIGHTS == "unet-like" and "We" not in instance_channels:
                 instance_channels.append("We")
 
+            # Soft Skeleton Recall: append tubed-skeleton aux channel after We, before I.
+            if cfg.LOSS.SKELETON_RECALL.ENABLE and "Sk" not in instance_channels:
+                instance_channels.append("Sk")
+            if "Sk" in instance_channels:
+                dst["Sk"] = {
+                    "dilation": dst.get("Sk", {}).get("dilation", cfg.LOSS.SKELETON_RECALL.TUBE_DILATIONS),
+                }
+                tgt = cfg.LOSS.SKELETON_RECALL.TARGET_CHANNEL
+                assert tgt in ("F", "M"), (
+                    "'LOSS.SKELETON_RECALL.TARGET_CHANNEL' must be 'F' or 'M', got {!r}".format(tgt)
+                )
+                assert tgt in instance_channels, (
+                    "Skeleton Recall TARGET_CHANNEL {!r} must be in PROBLEM.INSTANCE_SEG.DATA_CHANNELS "
+                    "(got {})".format(tgt, instance_channels)
+                )
+
             # Carry the raw instance labels as an 'I' channel whenever a geometry-derived target must be
             # recomputed from the augmented labels (see instance_channel_needs_regen): directional
-            # (flows Gv/Gh/Gz, HoVer H/V/Z, rays R, affinities A) or absolute-scale (raw/omnipose Db,
-            # unnormalized Dc/Dn) channels are corrupted by warping. 'I' is appended last (dropped before
-            # the model, carries no loss) so removing it shifts no other index.
+            # (flows Gv/Gh/Gz, HoVer H/V/Z, rays R, affinities A), absolute-scale (raw/omnipose Db,
+            # unnormalized Dc/Dn), or tubed-skeleton ('Sk') channels are corrupted by warping. 'I' is
+            # appended last (dropped before the model, carries no loss) so removing it shifts no other index.
             _extra_opts = cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS[0]
             if any(instance_channel_needs_regen(ch, _extra_opts) for ch in instance_channels) \
                     and "I" not in instance_channels:
@@ -805,6 +824,8 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                         losses.append("embedseg")
                     elif ch in ["We"]:
                         continue  # no loss for extra weight map
+                    elif ch in ["Sk"]:
+                        continue  # no loss: auxiliary skeleton-recall target
                     elif ch in ["I"]:
                         continue  # no loss: dropped by the generator before the model
                     else:
@@ -813,9 +834,19 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 if len(losses) > 0:
                     opts.extend(["PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES", losses])
         else:
-            assert len(cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES) == len([x for x in instance_channels if x not in ("We", "I")]), "'PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES' must have the same length as 'PROBLEM.INSTANCE_SEG.DATA_CHANNELS'"
+            predicted_channels = [x for x in instance_channels if x not in ("We", "I", "Sk")]
+            assert len(cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES) == len(predicted_channels), "'PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES' must have the same length as 'PROBLEM.INSTANCE_SEG.DATA_CHANNELS'"
             for loss in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES:
-                assert loss in ["bce", "ce", "mse", "l1", "mae", "embedseg"], "'PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES' can only have values in ['bce', 'mse', 'l1', 'ce', 'embedseg']"
+                assert loss in ["bce", "ce", "mse", "l1", "mae", "embedseg", "dice"], "'PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES' can only have values in ['bce', 'mse', 'l1', 'ce', 'embedseg', 'dice']"
+            # Soft Dice is only meaningful on binary / probability-like channels.
+            _dice_ok = {"F", "B", "M", "P", "C", "T", "A", "F_pre", "F_post", "F_cleft"}
+            for ch, loss in zip(predicted_channels, cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES):
+                if loss == "dice" and ch not in _dice_ok:
+                    raise ValueError(
+                        "'dice' loss is only allowed on binary/probability instance channels "
+                        f"{sorted(_dice_ok)}; got channel {ch!r}. Use l1/mse for continuous "
+                        "targets such as Db/Dc/Dn."
+                    )
 
         if (
             len(cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNEL_WEIGHTS) != channels_provided 
@@ -1590,12 +1621,13 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                     "E_sigma",
                     "E_seediness",
                     "We",
+                    "Sk",
                     "M",
                     "Gv",
                     "Gh",
                     "Gz",
                     "I",
-                ], "'PROBLEM.INSTANCE_SEG.DATA_CHANNELS' not in ['F', 'B', 'P', 'C', 'H', 'V', 'Z', 'Db', 'Dc', 'Dn', 'D', 'R', 'T', 'A', 'M', 'E_offset', 'E_sigma', 'E_seediness', 'We', 'Gv', 'Gh', 'Gz', 'I']"
+                ], "'PROBLEM.INSTANCE_SEG.DATA_CHANNELS' not in ['F', 'B', 'P', 'C', 'H', 'V', 'Z', 'Db', 'Dc', 'Dn', 'D', 'R', 'T', 'A', 'M', 'E_offset', 'E_sigma', 'E_seediness', 'We', 'Sk', 'Gv', 'Gh', 'Gz', 'I']"
             
             # Legacy mask used in CartoCell
             if "M" in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
@@ -1674,8 +1706,9 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 if cfg.PROBLEM.NDIM != "3D":
                     raise ValueError("'A' channel can only be used in 3D segmentation")
               
-            # 'We' and 'I' are added automatically, so the user provides no extra options for them.
-            chs = [x for x in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS if x not in ("We", "I")]
+            # 'We' and 'I' are added automatically and carry no user extra-opts. 'Sk' is also auxiliary
+            # but may carry a 'dilation' entry (tube radius for Skeleton Recall).
+            chs = [x for x in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS if x not in ("We", "I", "Sk")]
             extra_opts_list = cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS
 
             assert len(extra_opts_list) == 1, (
@@ -1683,13 +1716,19 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             )
             extra_opts = extra_opts_list[0]
             assert isinstance(extra_opts, dict), "'PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS[0]' must be a dict"
-            assert len(extra_opts) == len(chs), "'PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS' must have the same keys as the channels selected in 'PROBLEM.INSTANCE_SEG.DATA_CHANNELS'"
+            expected_opts = set(chs)
+            if "Sk" in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
+                expected_opts.add("Sk")
+            assert set(extra_opts.keys()) == expected_opts, (
+                "'PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS' keys {} must match predicted channels "
+                "{} (plus 'Sk' when present)".format(sorted(extra_opts.keys()), sorted(chs))
+            )
 
             # Every provided key must be supported and (if relevant) present in DATA_CHANNELS
             for key, val in extra_opts.items():
                 assert isinstance(val, dict), f"'DATA_CHANNELS_EXTRA_OPTS' for '{key}' must be a dict"
                 # Allow providing extra opts only for channels that are in DATA_CHANNELS
-                assert key in chs, f"'DATA_CHANNELS_EXTRA_OPTS' has '{key}' but it's not in DATA_CHANNELS"
+                assert key in expected_opts, f"'DATA_CHANNELS_EXTRA_OPTS' has '{key}' but it's not in DATA_CHANNELS"
 
                 ctx = f"PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS['{key}']"
 
@@ -1775,6 +1814,14 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                     continue  # no extra opts for E_seediness
                 elif key == "M":
                     continue  # no extra opts for M
+                elif key == "Sk":
+                    assert [x for x in val.keys() if x not in ("dilation",)] == [], (
+                        "{} can only have 'dilation' key, got {}".format(ctx, list(val.keys()))
+                    )
+                    if isinstance(val.get("dilation"), list):
+                        _assert_list(val, "dilation", ctx, length=dim_count)
+                    else:
+                        _assert_int(val, "dilation", ctx, min_val=0)
                 else:
                     raise ValueError(f"'PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS' for '{key}' channel is not supported")
 

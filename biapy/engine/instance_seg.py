@@ -320,10 +320,9 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                 return h
 
             for channel in self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
-                if channel in ["I", "We"]:
-                    # Virtual channels: "I" is used by the generator to regenerate the flows and dropped before
-                    # the batch reaches the model; "We" is an extra weight map. Neither is predicted, so they
-                    # consume no output channel and map to no head (consistent with the activations loop below).
+                if channel in ["I", "We", "Sk"]:
+                    # Virtual/aux channels: "I" feeds regeneration and is dropped before the model;
+                    # "We" is a border weight map; "Sk" is the Skeleton Recall target. None are predicted.
                     continue
                 # A DATA_CHANNEL maps to a single head; route it by where its first physical channel falls
                 # and check afterwards that all of its physical sub-channels landed in that one head.
@@ -448,6 +447,9 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                         self.model_output_channel_info[0] += "+" + channel
                 elif channel == "We":
                     continue
+                elif channel == "Sk":
+                    # Auxiliary tubed-skeleton GT for Soft Skeleton Recall; not predicted.
+                    continue
                 elif channel == "I":
                     # Virtual channel: the generator uses it to regenerate the flows from the augmented
                     # labels and drops it before the batch reaches the model, so it is never predicted.
@@ -531,6 +533,8 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                continue  # No metrics for these channels
             elif channel == "We":
                 continue
+            elif channel == "Sk":
+                continue  # auxiliary Skeleton Recall target; not predicted
             elif channel == "I":
                 continue  # dropped by the generator before the model
 
@@ -651,6 +655,8 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                 class_weights=self.cfg.LOSS.CLASS_WEIGHTS,
                 ignore_index=self.cfg.LOSS.IGNORE_INDEX,
                 device=self.device,
+                skeleton_recall_weight=self.cfg.LOSS.SKELETON_RECALL.WEIGHT,
+                skeleton_target_channel=self.cfg.LOSS.SKELETON_RECALL.TARGET_CHANNEL,
             )
         
         if self.cfg.LOSS.CONTRAST.ENABLE: 

@@ -145,6 +145,7 @@ def labels_into_channels(
     if (
         any(x in mode for x in ("Z", "V", "H", "Gv", "Gh", "Gz"))
         or ("P" in mode and channel_extra_opts.get("P", {}).get("type", "") == "skeleton")
+        or ("Sk" in mode)
         or ("Dc" in mode)
         or ("D" in mode)
     ):
@@ -534,6 +535,27 @@ def labels_into_channels(
     if "I" in mode:
         new_mask[..., channel_offsets["I"]] = vol.copy()
 
+    # ---------- Sk (tubed skeleton; Skeleton Recall target) ----------
+    if "Sk" in mode:
+        sk_opts = channel_extra_opts.get("Sk", {})
+        sk_dil = sk_opts.get("dilation", 1)
+        sk_out = np.zeros_like(fg_mask, dtype=np.uint8)
+        # Skeletonize per instance so neurons that touch keep separate centrelines. OR (not '+=') so
+        # the channel stays binary where two instance bounding boxes overlap.
+        for i, lb in tqdm(enumerate(instances), disable=disable_tqdm):
+            slc = slice_from_props(props_tbl, i, vol.ndim)
+            sub = (vol[slc] == lb)
+            if not sub.any():
+                continue
+            sk_out[slc] |= skeletonize(sub).astype(np.uint8)
+        if (isinstance(sk_dil, int) and sk_dil > 0) or (isinstance(sk_dil, list) and any(x > 0 for x in sk_dil)):
+            sk_dil = [sk_dil,] * sk_out.ndim if isinstance(sk_dil, int) else sk_dil
+            sk_out = dilation(sk_out, footprint=generate_ellipse_footprint(sk_dil), mode="min").astype(np.uint8)
+            # Clip the tube back to the foreground: dilation overshoots wherever a neurite is
+            # thinner than the tube radius.
+            sk_out &= fg_mask
+        new_mask[..., channel_offsets["Sk"]] = sk_out
+
     if "We" in mode:
         mask_to_use = vol
         if "F" in mode:
@@ -598,6 +620,8 @@ def labels_into_channels(
                 continue  
             elif mod == "We":
                 suffix = "_border_weights.tif"
+            elif mod == "Sk":
+                suffix = "_tubed_skeleton.tif"
             elif mod == "M":
                 suffix = "_CartoCell_M_channel.tif"
             else:

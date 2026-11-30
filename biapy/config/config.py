@@ -265,6 +265,8 @@ class Config:
         #  - "bce"/"ce": binary cross entropy. Ref: https://pytorch.org/docs/stable/generated/torch.nn.BCEWithLogitsLoss.html
         #  - "l1"/"mae": mean absolute error. Ref: https://pytorch.org/docs/stable/generated/torch.nn.L1Loss.html
         #  - "mse": mean squared error. Ref: https://pytorch.org/docs/stable/generated/torch.nn.MSELoss.html
+        #  - "dice": soft Dice loss (binary/probability channels only: F, B, M, P, C, T, A, F_*).
+        #    Ref: same DiceLoss used by semantic LOSS.TYPE=DICE.
         #  - "triplet": triplet loss. Ref: https://pytorch.org/docs/stable/generated/torch.nn.TripletMarginLoss.html
         _C.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES = []
         # Whether to apply a rebalancing strategy to the loss function to give more importance to underrepresented pixels within the channels. 
@@ -1962,6 +1964,16 @@ class Config:
         _C.LOSS.CONTRAST.MEMORY_SIZE = 5000
         _C.LOSS.CONTRAST.PROJ_DIM = 256
         _C.LOSS.CONTRAST.PIXEL_UPD_FREQ = 10
+
+        # Soft Skeleton Recall (Kirchhoff et al. / nnU-Net Skeleton-Recall). When ENABLE, an auxiliary
+        # tubed-skeleton GT channel 'Sk' is auto-appended (like BORDER_EXTRA_WEIGHTS -> 'We') and a
+        # recall term is added on TARGET_CHANNEL (see instance_segmentation_loss).
+        _C.LOSS.SKELETON_RECALL = CN()
+        _C.LOSS.SKELETON_RECALL.ENABLE = False
+        _C.LOSS.SKELETON_RECALL.WEIGHT = 1.0
+        # Tube radius around the centreline (int or per-axis list). Default 1 suits thin FISBe neurites.
+        _C.LOSS.SKELETON_RECALL.TUBE_DILATIONS = 1
+        _C.LOSS.SKELETON_RECALL.TARGET_CHANNEL = "F"
 
         # Fine-grained GAN composition. Set any weight to 0.0 to disable that term.
         # Used when LOSS.TYPE == "CYCLEGAN".
