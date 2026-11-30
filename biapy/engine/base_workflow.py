@@ -2673,10 +2673,17 @@ class Base_Workflow(metaclass=ABCMeta):
                 if self.cfg.SYSTEM.NUM_GPUS > 1 and is_dist_avail_and_initialized():
                     dist.barrier()
 
-        self.after_all_chunk_prediction_workflow_process()
+        # A job restricted to the 'prediction' phase (e.g. a GPU-only job) leaves the workflow process
+        # (instance creation, TIF, matching stats) to a later job that reuses the raw predictions.
+        run_workflow_process = (
+            self.cfg.TEST.BY_CHUNKS.WORKFLOW_PROCESS.TYPE == "chunk_by_chunk"
+            or "instance_creation" in self.cfg.TEST.BY_CHUNKS.PHASES
+        )
+        if run_workflow_process:
+            self.after_all_chunk_prediction_workflow_process()
 
-        if is_main_process():
-            self.after_all_chunk_prediction_workflow_process_master_rank()
+            if is_main_process():
+                self.after_all_chunk_prediction_workflow_process_master_rank()
 
         # Wait until all threads are done so the main thread can create the full size image
         if self.cfg.SYSTEM.NUM_GPUS > 1 and is_dist_avail_and_initialized():
