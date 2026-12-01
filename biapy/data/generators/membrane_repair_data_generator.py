@@ -1,5 +1,5 @@
 """
-Dedicated data generator for the membrane-repair problem (PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR).
+Dedicated data generator for the membrane-repair problem (PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR).
 
 Reuses ``PairBaseDataGenerator.apply_transform`` (geometric warps, content augmentors, and online
 regeneration of the GT affinity ('A') channel from the warped instance-label ('I') channel) via
@@ -13,8 +13,9 @@ not appended to -- by the channels derived from them, recomputed every call (nev
 disk). This mixin is the one place X's width changes: raw ``SOURCE_CHANNELS`` width in, derived-
 only width out.
 """
+import copy
 import random
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -23,8 +24,13 @@ from numpy.typing import NDArray
 from biapy.data.generators.pair_data_2D_generator import Pair2DImageDataGenerator
 from biapy.data.generators.pair_data_3D_generator import Pair3DImageDataGenerator
 from biapy.data.membrane_channels import derive_membrane_input_channels, source_channel_offsets
+from biapy.data.pre_processing import channel_physical_offsets, labels_into_channels
 from biapy.data.generators.membrane_augmentors import (
     artifact_corruption,
+    internal_membranes,
+    membrane_dust,
+    ridge_membrane_response,
+    ridge_membranes,
     skeleton_perturbation,
     slice_dropout,
     spurious_bridge,
@@ -48,6 +54,10 @@ class MembraneRepairGeneratorMixin:
         bridge_aug: Dict = {},
         artifact_aug: Dict = {},
         skeleton_perturb_aug: Dict = {},
+        internal_membrane_aug: Dict = {},
+        ridge_membrane_aug: Dict = {},
+        membrane_dust_aug: Dict = {},
+        ignore_value: Optional[int] = None,
         **kwargs,
     ):
         """
@@ -76,6 +86,20 @@ class MembraneRepairGeneratorMixin:
             augmentor-specific range keys (see ``biapy.data.generators.membrane_augmentors``).
             ``artifact_aug``'s blob artifact affects every channel, not just the membrane channel.
 
+        internal_membrane_aug, ridge_membrane_aug : dict, optional
+            ``{"enable": bool, "prob": float, ...}``: fake membranes inside instances (mito-like shells / raw
+            ridges), see ``internal_membranes``/``ridge_membranes`` in ``biapy.data.generators.membrane_augmentors``.
+            Both are anchored on the ridge response of "raw" and need it in SOURCE_CHANNELS, plus the 'I' channel.
+
+        membrane_dust_aug : dict, optional
+            ``{"enable": bool, "prob": float, ...}``: dust (clouds, specks, rings) around the membranes, on each
+            z-slice independently with probability ``"prob"``, see ``membrane_dust`` in
+            ``biapy.data.generators.membrane_augmentors``.
+
+        ignore_value : int, optional
+            Ignore label (``LOSS.IGNORE_INDEX``) in the membrane channel. Fed to the model as 0; the
+            affinities between two ignored voxels are set to this value.
+
         **kwargs : dict
             Forwarded to ``Pair2DImageDataGenerator``/``Pair3DImageDataGenerator``. Must include
             ``shape`` set to ``DATA.PATCH_SIZE``, channel count ``len(source_channels)``.
@@ -97,6 +121,9 @@ class MembraneRepairGeneratorMixin:
         self.bridge_aug = dict(bridge_aug)
         self.artifact_aug = dict(artifact_aug)
         self.skeleton_perturb_aug = dict(skeleton_perturb_aug)
+        self.internal_membrane_aug = dict(internal_membrane_aug)
+        self.ridge_membrane_aug = dict(ridge_membrane_aug)
+        self.membrane_dust_aug = dict(membrane_dust_aug)
 
         self.channel_offsets = source_channel_offsets(self.source_channels, self.derived_channels)
         self.membrane_idx = self.channel_offsets.get("membrane")
@@ -109,9 +136,29 @@ class MembraneRepairGeneratorMixin:
             ("bridge_aug", self.bridge_aug),
             ("artifact_aug", self.artifact_aug),
             ("skeleton_perturb_aug", self.skeleton_perturb_aug),
+            ("internal_membrane_aug", self.internal_membrane_aug),
+            ("ridge_membrane_aug", self.ridge_membrane_aug),
+            ("membrane_dust_aug", self.membrane_dust_aug),
         ):
             if aug.get("enable") and self.membrane_idx is None:
                 raise ValueError(f"{name} requires 'membrane' in SOURCE_CHANNELS.")
+        for name, aug in (("internal_membrane_aug", self.internal_membrane_aug), ("ridge_membrane_aug", self.ridge_membrane_aug)):
+            if aug.get("enable") and self.instance_channel is None:
+                raise ValueError(f"{name} requires the 'I' channel in DATA_CHANNELS.")
+        for name, aug in (("internal_membrane_aug", self.internal_membrane_aug), ("ridge_membrane_aug", self.ridge_membrane_aug)):
+            if aug.get("enable") and "raw" not in self.channel_offsets:
+                raise ValueError(f"{name} requires 'raw' in SOURCE_CHANNELS.")
+        for name, aug in (("gap_aug", self.gap_aug), ("bridge_aug", self.bridge_aug), ("membrane_dust_aug", self.membrane_dust_aug)):
+            if aug.get("enable") and aug.get("raw_prob", 0) > 0 and "raw" not in self.channel_offsets:
+                raise ValueError(f"{name}'s RAW_PROB requires 'raw' in SOURCE_CHANNELS.")
+
+        self.ignore_value = ignore_value
+        self.ignore_mask_col = None
+        if self.ignore_value is not None:
+            # Ignore mask travels as an extra binary mask channel through the augmentations
+            self.ignore_mask_col = self.Y_channels
+            self.mask_norm = copy.deepcopy(self.mask_norm)
+            self.mask_norm["per_channel_info"][self.ignore_mask_col] = {"type": "bin", "div": False}
 
     def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
         """
@@ -134,7 +181,7 @@ class MembraneRepairGeneratorMixin:
         img, mask = self.load_sample(index, geom_enlarge=True)
         img, mask = self.apply_transform(
             img, mask, e_im=None, e_mask=None,
-            resolution_norm_factor=self.resolution_norm_factor(index),
+            sample_resolution=self.resolution_for_affinities(index),
         )
 
         # Drop the instance-label regeneration source: it must never reach the model.
@@ -155,7 +202,7 @@ class MembraneRepairGeneratorMixin:
 
     def apply_transform(
         self, image: NDArray, mask: NDArray, e_im, e_mask,
-        diam_factor: float = 1.0, resolution_norm_factor: float = 1.0,
+        diam_factor: float = 1.0, sample_resolution: Optional[Tuple[float, ...]] = None,
     ):
         """
         Apply the shared geometric/content augmentations and GT affinity regeneration (inherited,
@@ -177,9 +224,9 @@ class MembraneRepairGeneratorMixin:
         diam_factor : float, optional
             Unused here (Cellpose-only); forwarded for signature compatibility.
 
-        resolution_norm_factor : float, optional
-            Per-sample in-plane resolution normalization factor; forwarded to the inherited
-            ``apply_transform`` (see ``PairBaseDataGenerator.resolution_norm_factor``).
+        sample_resolution : tuple of float, optional
+            Per-sample ``(z, y, x)`` resolution; forwarded to the inherited ``apply_transform`` for
+            'A'-channel regeneration (see ``PairBaseDataGenerator.resolution_for_affinities``).
 
         Returns
         -------
@@ -190,10 +237,52 @@ class MembraneRepairGeneratorMixin:
         mask : 3D/4D Numpy array
             GT channel stack, warped and with 'A' regenerated (unchanged shape).
         """
+        if self.ignore_value is not None:
+            ignored = image[..., self.membrane_idx] == self.ignore_value
+            image[..., self.membrane_idx][ignored] = 0
+            mask = np.concatenate([mask, ignored[..., None].astype(mask.dtype)], axis=-1)
+
         image, mask = super().apply_transform(
             image, mask, e_im, e_mask,
-            diam_factor=diam_factor, resolution_norm_factor=resolution_norm_factor,
+            diam_factor=diam_factor, sample_resolution=sample_resolution,
         )
+
+        if self.ignore_value is not None:
+            ignored = mask[..., self.ignore_mask_col] > 0.5
+            mask = np.delete(mask, self.ignore_mask_col, axis=-1)
+            mask = self._ignore_affinities(mask, ignored, sample_resolution)
+
+        # First, so the fake membranes also get perturbations/gaps
+        do_internal = self.internal_membrane_aug.get("enable") and self.da
+        do_ridge = self.ridge_membrane_aug.get("enable") and self.da
+        if do_internal or do_ridge:
+            # Ridge response of the raw image, shared by both augmentors
+            raw_idx = self.channel_offsets["raw"]
+            raw = image[..., raw_idx] if self.ndim == 3 else image[None, ..., raw_idx]
+            response = ridge_membrane_response(raw, float(self.ridge_membrane_aug.get("z_sigma", 1.0)))
+            labels = mask[..., self.instance_channel]
+        if do_internal:
+            opts = {k: v for k, v in self.internal_membrane_aug.items() if k != "enable"}
+            image = internal_membranes(image, self.membrane_idx, raw_idx, labels, self.ndim, response=response, **opts)
+        if do_ridge:
+            opts = {k: v for k, v in self.ridge_membrane_aug.items() if k not in ("enable", "z_sigma")}
+            image = ridge_membranes(image, self.membrane_idx, raw_idx, labels, self.ndim, response=response, **opts)
+
+        # Corruption order: fake membranes (above), geometry jitter of all membranes, dust around them, gap/bridge
+        # bands and the black-outs last (artifacts, slice dropout). So the jitter's dilation never refills gaps or
+        # grows bands, the dust keeps its shape, and nothing is painted into a blacked-out area.
+        if self.skeleton_perturb_aug.get("enable") and self.da:
+            image = skeleton_perturbation(
+                image,
+                self.membrane_idx,
+                self.ndim,
+                prob=float(self.skeleton_perturb_aug.get("prob", 0.3)),
+                radius_range=tuple(self.skeleton_perturb_aug.get("radius_range", (1, 2))),
+            )
+
+        if self.membrane_dust_aug.get("enable") and self.da:
+            opts = {k: v for k, v in self.membrane_dust_aug.items() if k != "enable"}
+            image = membrane_dust(image, self.membrane_idx, self.ndim, raw_idx=self.channel_offsets.get("raw"), **opts)
 
         if self.gap_aug.get("enable") and self.da:
             image = synthetic_gap(
@@ -204,6 +293,9 @@ class MembraneRepairGeneratorMixin:
                 length_range=tuple(self.gap_aug.get("length_range", (0.3, 1.0))),
                 thickness_range=tuple(self.gap_aug.get("thickness_range", (4, 9))),
                 n_lines=tuple(self.gap_aug.get("n_lines", (1, 3))),
+                raw_idx=self.channel_offsets.get("raw"),
+                raw_prob=float(self.gap_aug.get("raw_prob", 0.0)),
+                raw_strength_range=tuple(self.gap_aug.get("raw_strength_range", (0.5, 1.0))),
             )
 
         if self.bridge_aug.get("enable") and self.da:
@@ -215,6 +307,9 @@ class MembraneRepairGeneratorMixin:
                 length_range=tuple(self.bridge_aug.get("length_range", (0.3, 1.0))),
                 thickness_range=tuple(self.bridge_aug.get("thickness_range", (4, 9))),
                 n_lines=tuple(self.bridge_aug.get("n_lines", (1, 3))),
+                raw_idx=self.channel_offsets.get("raw"),
+                raw_prob=float(self.bridge_aug.get("raw_prob", 0.0)),
+                raw_strength_range=tuple(self.bridge_aug.get("raw_strength_range", (0.2, 0.5))),
             )
 
         if self.artifact_aug.get("enable") and self.da:
@@ -227,15 +322,6 @@ class MembraneRepairGeneratorMixin:
                 band_thickness_range=tuple(self.artifact_aug.get("band_thickness_range", (50, 70))),
                 blob_size_range=tuple(self.artifact_aug.get("blob_size_range", (0.1, 0.3))),
                 blob_n_range=tuple(self.artifact_aug.get("blob_n_range", (1, 3))),
-            )
-
-        if self.skeleton_perturb_aug.get("enable") and self.da:
-            image = skeleton_perturbation(
-                image,
-                self.membrane_idx,
-                self.ndim,
-                prob=float(self.skeleton_perturb_aug.get("prob", 0.3)),
-                radius_range=tuple(self.skeleton_perturb_aug.get("radius_range", (1, 2))),
             )
 
         # Must run before 'derive' below: dropping a source channel after deriving would leave its
@@ -258,6 +344,43 @@ class MembraneRepairGeneratorMixin:
         )
 
         return image, mask
+
+    def _ignore_affinities(
+        self, mask: NDArray, ignored: NDArray, sample_resolution: Optional[Tuple[float, ...]] = None
+    ) -> NDArray:
+        """
+        Set to ``ignore_value`` every 'A' target whose two voxels are both ignored.
+
+        Parameters
+        ----------
+        mask : 3D/4D Numpy array
+            GT channel stack (without the ignore mask channel).
+
+        ignored : 2D/3D Numpy array of bool
+            Ignore mask, same spatial shape as ``mask``.
+
+        sample_resolution : tuple of float, optional
+            Per-sample ``(z, y, x)`` resolution, as used to regenerate 'A'.
+
+        Returns
+        -------
+        mask : 3D/4D Numpy array
+            ``mask`` with the ignored affinity entries set to ``ignore_value``.
+        """
+        if not ignored.any():
+            return mask
+        a_opts = dict(self.channel_extra_opts.get("A", {}))
+        a_opts["widen_borders"] = 0
+        kwargs = {}
+        if self.ndim == 3:
+            kwargs["resolution"] = sample_resolution if sample_resolution is not None else self.default_resolution_zyx
+        both_ignored = labels_into_channels(
+            ignored[..., None].astype(np.int32), mode=["A"], channel_extra_opts={"A": a_opts}, **kwargs
+        ) > 0.5
+        a_start = channel_physical_offsets(self.data_channels, self.channel_extra_opts)["A"]
+        a_block = mask[..., a_start : a_start + both_ignored.shape[-1]]
+        a_block[both_ignored] = self.ignore_value
+        return mask
 
 
 class Membrane2DRepairDataGenerator(MembraneRepairGeneratorMixin, Pair2DImageDataGenerator):

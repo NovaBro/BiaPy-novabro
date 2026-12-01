@@ -7,12 +7,13 @@ It supports both 2D and 3D data, and includes implementations of various pixel m
 used in self-supervised denoising approaches such as Noise2Void (N2V).
 """
 import math
+from functools import partial
 import torch
 import numpy as np
 import numpy.ma as ma
 from tqdm import tqdm
 from torchmetrics.regression import MeanSquaredError, MeanAbsoluteError
-from typing import Tuple, Callable, Dict, Optional
+from typing import Tuple, Callable, Dict, List, Optional
 from numpy.typing import NDArray
 
 from biapy.data.data_2D_manipulation import (
@@ -25,9 +26,16 @@ from biapy.data.data_3D_manipulation import (
 )
 from biapy.engine.base_workflow import Base_Workflow
 from biapy.data.data_manipulation import save_tif
-from biapy.utils.misc import to_pytorch_format, to_numpy_format, crop_border_tensor, is_main_process, MetricLogger
+from biapy.utils.misc import (
+    to_pytorch_format,
+    to_numpy_format,
+    crop_border_tensor,
+    is_main_process,
+    MetricLogger,
+)
 from biapy.engine.metrics import n2v_loss_mse, loss_encapsulation, CycleGanLoss
 from biapy.data.norm import undo_image_norm, normalize_image
+from biapy.data.pre_processing import resize_images
 from biapy.utils.util import check_downsample_division
 from biapy.data.post_processing.post_processing import ensemble8_2d_predictions
 
@@ -79,10 +87,12 @@ class Denoising_Workflow(Base_Workflow):
         self.is_y_mask = False
         self.load_Y_val = cfg.PROBLEM.DENOISING.LOAD_GT_DATA
 
+        loss_type_upper = [str(n).upper() for n in self.cfg.LOSS.TYPE]
+        uses_gan = "BCE" in loss_type_upper or "HINGE" in loss_type_upper
         self.norm_module["target_type"] = "image"
-        self.norm_module["norm_target"] = bool(self.cfg.LOSS.TYPE == "CYCLEGAN")
+        self.norm_module["norm_target"] = uses_gan
         self.test_norm_module["target_type"] = "image"
-        self.test_norm_module["norm_target"] = bool(self.cfg.LOSS.TYPE == "CYCLEGAN")
+        self.test_norm_module["norm_target"] = uses_gan
 
     def define_activations_and_channels(self):
         """
@@ -121,6 +131,69 @@ class Denoising_Workflow(Base_Workflow):
         self.model_output_channel_info = ["pred{}".format(i) for i in range(len(self.model_output_channels))]
 
         super().define_activations_and_channels()
+
+    def _train_pred_preview_spec(self, n_input: int, n_gt: Optional[int], n_pred: int) -> Dict[str, List[Dict]]:
+        """Composite images. N2V targets ([values, mask]) are not shown."""
+        if n_gt is not None and n_gt == 2 * n_input:
+            n_gt = None
+        return self._composite_preview_spec(n_input, n_gt, n_pred)
+
+    def _prepare_train_pred_sample_batch(self):
+        """
+        Noise2Void: follow the samples without its masking, so the input shown is the image as the user knows it
+        and the prediction is the one of that image, as when the model is used.
+        """
+        generator = self.val_generator if self.val_generator else self.train_generator
+        dataset = getattr(generator, "dataset", None)
+        if not getattr(dataset, "n2v", False):
+            return super()._prepare_train_pred_sample_batch()
+        self._train_pred_n2v_dataset = dataset
+        dataset.n2v = False
+        try:
+            super()._prepare_train_pred_sample_batch()
+        finally:
+            dataset.n2v = True
+
+    def _n2v_structmask_preview(self) -> bool:
+        """Whether the training prediction samples show the input masked with ``PROBLEM.DENOISING.N2V_STRUCTMASK``."""
+        dataset = getattr(self, "_train_pred_n2v_dataset", None)
+        return dataset is not None and dataset.n2v_structMask is not None
+
+    def _train_pred_shown_targets(self, images_np: NDArray, targets_np: Optional[NDArray]) -> Optional[NDArray]:
+        """
+        Noise2Void: the ground truth, if loaded. With ``PROBLEM.DENOISING.N2V_STRUCTMASK``, the input masked as the
+        network sees it in training instead, as its lines of random values can't be told apart from the image in
+        the input itself.
+        """
+        dataset = getattr(self, "_train_pred_n2v_dataset", None)
+        if dataset is None:
+            return targets_np
+        # Without the ground truth the targets are the input itself; N2V targets ([values, mask]) only if the
+        # masking could not be disabled
+        if not dataset.n2v_load_gt or (targets_np is not None and targets_np.shape[-1] != images_np.shape[-1]):
+            targets_np = None
+        if not self._n2v_structmask_preview():
+            return targets_np
+        # prepare_n2v reseeds the global RNG for validation data
+        rng = np.random.get_state()
+        try:
+            gt = targets_np if targets_np is not None else images_np
+            return np.stack([dataset.prepare_n2v(images_np[i], gt[i])[0] for i in range(len(images_np))])
+        finally:
+            np.random.set_state(rng)
+
+    def _train_pred_columns(self) -> Dict[str, Dict[str, str]]:
+        if not self._n2v_structmask_preview():
+            return {}
+        return {
+            "gt": {
+                "title": "Masked input",
+                "info": "What the network sees during training. Noise2Void learns to remove the noise by hiding some "
+                "pixels of the input and predicting them from their neighbors (with N2V_STRUCTMASK it also hides a "
+                "short line around each of them, for noise that is correlated along the rows). The predictions are "
+                "made on the input without masking, as when the model is used.",
+            }
+        }
 
     def define_metrics(self):
         """
@@ -177,14 +250,15 @@ class Denoising_Workflow(Base_Workflow):
                 )
                 self.test_metric_names.append("MAE")
 
-        # print("Overriding 'LOSS.TYPE' to set it to N2V loss (masked MSE)")
-        if self.cfg.LOSS.TYPE == "MSE":
-            self.loss = loss_encapsulation(n2v_loss_mse)
-        elif self.cfg.LOSS.TYPE == "CYCLEGAN":
+        # 'BCE'/'HINGE' in LOSS.TYPE selects the adversarial path; otherwise a single N2V masked MSE.
+        loss_names_upper = [str(n).upper() for n in self.cfg.LOSS.TYPE]
+        if "BCE" in loss_names_upper or "HINGE" in loss_names_upper:
             self.cyclegan_loss = CycleGanLoss(cfg=self.cfg, device=self.device)
             self.loss = self.NAFNetGan_loss_wrapper
             if "loss_discriminator" not in self.loss_names:
                 self.loss_names.append("loss_discriminator")
+        elif loss_names_upper == ["MSE"]:
+            self.loss = loss_encapsulation(n2v_loss_mse)
 
         super().define_metrics()
 
@@ -282,15 +356,16 @@ class Denoising_Workflow(Base_Workflow):
         list_to_use = self.train_metrics if train else self.test_metrics
         list_names_to_use = self.train_metric_names if train else self.test_metric_names
 
+        # Train/val targets are N2V [values, mask] unless using NAFNet.
+        if train and self.cfg.MODEL.ARCHITECTURE.lower() != "nafnet":
+            n_ch = _output.shape[1]
+            n2v_mask = _targets[:, n_ch:].bool()
+            _output = _output[n2v_mask]
+            _targets = _targets[:, :n_ch][n2v_mask]
+
         with torch.no_grad():
             for i, metric in enumerate(list_to_use):
-                # Nafnet for Gan With Supervised
-                if self.cfg.PROBLEM.DENOISING.LOAD_GT_DATA:
-                    target_for_metric = _targets.contiguous()
-                # Normal N2Void
-                else:
-                    target_for_metric = _targets[:, _output.shape[1]:].contiguous()
-                val = metric(_output.contiguous(), target_for_metric)
+                val = metric(_output.contiguous(), _targets.contiguous())
                 val = val.item() if not torch.isnan(val) else 0
                 out_metrics[list_names_to_use[i]] = val
 
@@ -306,6 +381,11 @@ class Denoising_Workflow(Base_Workflow):
             return True
 
         original_data_shape = self.current_sample["X"].shape
+
+        # Keep native GT aside until the metrics.
+        native_Y = None
+        if self.cfg.DATA.PREPROCESS.TEST and "rescaled_shape" in self.current_sample:
+            native_Y, self.current_sample["Y"] = self.current_sample["Y"], None
 
         if self.cfg.TEST.FULL_IMG and self.cfg.PROBLEM.NDIM == "2D":
             self.current_sample["X"], o_test_shape = check_downsample_division(
@@ -401,6 +481,10 @@ class Denoising_Workflow(Base_Workflow):
             if reflected_orig_shape != pred.shape:
                 if self.cfg.PROBLEM.NDIM == "2D":
                     pred = pred[:, -reflected_orig_shape[1] :, -reflected_orig_shape[2] :]  # type: ignore
+                    if self.current_sample["Y"] is not None:
+                        self.current_sample["Y"] = self.current_sample["Y"][
+                            :, -reflected_orig_shape[1] :, -reflected_orig_shape[2] :
+                        ]
                 else:
                     pred = pred[
                         :,
@@ -408,6 +492,29 @@ class Denoising_Workflow(Base_Workflow):
                         -reflected_orig_shape[2] :,
                         -reflected_orig_shape[3] :,
                     ]  # type: ignore
+                    if self.current_sample["Y"] is not None:
+                        self.current_sample["Y"] = self.current_sample["Y"][
+                            :,
+                            -reflected_orig_shape[1] :,
+                            -reflected_orig_shape[2] :,
+                            -reflected_orig_shape[3] :,
+                        ]
+
+        # Resize prediction to the native GT shape.
+        if self.cfg.DATA.PREPROCESS.TEST and "rescaled_shape" in self.current_sample:
+            self.current_sample["Y"] = native_Y
+            native_shape = native_Y.shape[1:-1] if native_Y is not None else self.current_sample["rescaled_shape"][:-1]
+            rescaled_shape = (1,) + tuple(native_shape) + (pred.shape[-1],)
+            pred = resize_images(
+                [pred],
+                output_shape=rescaled_shape,
+                order=self.cfg.DATA.PREPROCESS.RESIZE.ORDER,
+                mode=self.cfg.DATA.PREPROCESS.RESIZE.MODE,
+                cval=self.cfg.DATA.PREPROCESS.RESIZE.CVAL,
+                clip=self.cfg.DATA.PREPROCESS.RESIZE.CLIP,
+                preserve_range=self.cfg.DATA.PREPROCESS.RESIZE.PRESERVE_RANGE,
+                anti_aliasing=self.cfg.DATA.PREPROCESS.RESIZE.ANTI_ALIASING,
+            )[0]
 
         # Undo normalization
         pred = undo_image_norm(pred, self.current_sample["X_norm"])
@@ -430,6 +537,11 @@ class Denoising_Workflow(Base_Workflow):
 
         # Calculate metrics
         if self.current_sample["Y"] is not None:
+            if pred.shape[:-1] != self.current_sample["Y"].shape[:-1]:
+                raise ValueError(
+                    f"Prediction shape {pred.shape} does not match GT shape {self.current_sample['Y'].shape} "
+                    f"for '{self.current_sample['X_filename']}'"
+                )
             metric_values = self.metric_calculation(output=pred, targets=self.current_sample["Y"], train=False)
             for metric in metric_values:
                 if str(metric).lower() not in self.stats["merge_patches"]:
@@ -647,6 +759,14 @@ def mask_center(local_sub_patch_radius, ndims=2):
     return ma.make_mask(patch_wo_center)
 
 
+def _normal_withoutCP(local_sub_patch_radius, patch, coords, dims, structN2Vmask=None):
+    vals = []
+    for coord in zip(*coords):
+        rand_coords = random_neighbor(patch.shape, coord)
+        vals.append(patch[tuple(rand_coords)])
+    return vals
+
+
 def pm_normal_withoutCP(local_sub_patch_radius):
     """
     Return a function that samples a random neighbor from a normal distribution (without center pixel).
@@ -661,14 +781,18 @@ def pm_normal_withoutCP(local_sub_patch_radius):
     Callable
         Function that takes (patch, coords, dims, structN2Vmask) and returns values from random neighbors.
     """
-    def normal_withoutCP(patch, coords, dims, structN2Vmask=None):
-        vals = []
-        for coord in zip(*coords):
-            rand_coords = random_neighbor(patch.shape, coord)
-            vals.append(patch[tuple(rand_coords)])
-        return vals
+    return partial(_normal_withoutCP, local_sub_patch_radius)
 
-    return normal_withoutCP
+
+def _patch_mean(local_sub_patch_radius, patch, coords, dims, structN2Vmask=None):
+    patch_wo_center = mask_center(local_sub_patch_radius, ndims=dims)
+    vals = []
+    for coord in zip(*coords):
+        sub_patch, crop_neg, crop_pos = get_subpatch(patch, coord, local_sub_patch_radius)
+        slices = [slice(-n, s - p) for n, p, s in zip(crop_neg, crop_pos, patch_wo_center.shape)]  # type: ignore
+        sub_patch_mask = (structN2Vmask or patch_wo_center)[tuple(slices)]
+        vals.append(np.mean(sub_patch[sub_patch_mask]))
+    return vals
 
 
 def pm_mean(local_sub_patch_radius):
@@ -685,17 +809,18 @@ def pm_mean(local_sub_patch_radius):
     Callable
         Function that takes (patch, coords, dims, structN2Vmask) and returns mean values.
     """
-    def patch_mean(patch, coords, dims, structN2Vmask=None):
-        patch_wo_center = mask_center(local_sub_patch_radius, ndims=dims)
-        vals = []
-        for coord in zip(*coords):
-            sub_patch, crop_neg, crop_pos = get_subpatch(patch, coord, local_sub_patch_radius)
-            slices = [slice(-n, s - p) for n, p, s in zip(crop_neg, crop_pos, patch_wo_center.shape)]  # type: ignore
-            sub_patch_mask = (structN2Vmask or patch_wo_center)[tuple(slices)]
-            vals.append(np.mean(sub_patch[sub_patch_mask]))
-        return vals
+    return partial(_patch_mean, local_sub_patch_radius)
 
-    return patch_mean
+
+def _patch_median(local_sub_patch_radius, patch, coords, dims, structN2Vmask=None):
+    patch_wo_center = mask_center(local_sub_patch_radius, ndims=dims)
+    vals = []
+    for coord in zip(*coords):
+        sub_patch, crop_neg, crop_pos = get_subpatch(patch, coord, local_sub_patch_radius)
+        slices = [slice(-n, s - p) for n, p, s in zip(crop_neg, crop_pos, patch_wo_center.shape)]  # type: ignore
+        sub_patch_mask = (structN2Vmask or patch_wo_center)[tuple(slices)]
+        vals.append(np.median(sub_patch[sub_patch_mask]))
+    return vals
 
 
 def pm_median(local_sub_patch_radius):
@@ -712,17 +837,16 @@ def pm_median(local_sub_patch_radius):
     Callable
         Function that takes (patch, coords, dims, structN2Vmask) and returns median values.
     """
-    def patch_median(patch, coords, dims, structN2Vmask=None):
-        patch_wo_center = mask_center(local_sub_patch_radius, ndims=dims)
-        vals = []
-        for coord in zip(*coords):
-            sub_patch, crop_neg, crop_pos = get_subpatch(patch, coord, local_sub_patch_radius)
-            slices = [slice(-n, s - p) for n, p, s in zip(crop_neg, crop_pos, patch_wo_center.shape)]  # type: ignore
-            sub_patch_mask = (structN2Vmask or patch_wo_center)[tuple(slices)]
-            vals.append(np.median(sub_patch[sub_patch_mask]))
-        return vals
+    return partial(_patch_median, local_sub_patch_radius)
 
-    return patch_median
+
+def _random_neighbor_withCP_uniform(local_sub_patch_radius, patch, coords, dims, structN2Vmask=None):
+    vals = []
+    for coord in zip(*coords):
+        sub_patch, _, _ = get_subpatch(patch, coord, local_sub_patch_radius)
+        rand_coords = [np.random.randint(0, s) for s in sub_patch.shape[0:dims]]
+        vals.append(sub_patch[tuple(rand_coords)])
+    return vals
 
 
 def pm_uniform_withCP(local_sub_patch_radius):
@@ -739,15 +863,18 @@ def pm_uniform_withCP(local_sub_patch_radius):
     Callable
         Function that takes (patch, coords, dims, structN2Vmask) and returns random values.
     """
-    def random_neighbor_withCP_uniform(patch, coords, dims, structN2Vmask=None):
-        vals = []
-        for coord in zip(*coords):
-            sub_patch, _, _ = get_subpatch(patch, coord, local_sub_patch_radius)
-            rand_coords = [np.random.randint(0, s) for s in sub_patch.shape[0:dims]]
-            vals.append(sub_patch[tuple(rand_coords)])
-        return vals
+    return partial(_random_neighbor_withCP_uniform, local_sub_patch_radius)
 
-    return random_neighbor_withCP_uniform
+
+def _random_neighbor_withoutCP_uniform(local_sub_patch_radius, patch, coords, dims, structN2Vmask=None):
+    patch_wo_center = mask_center(local_sub_patch_radius, ndims=dims)
+    vals = []
+    for coord in zip(*coords):
+        sub_patch, crop_neg, crop_pos = get_subpatch(patch, coord, local_sub_patch_radius)
+        slices = [slice(-n, s - p) for n, p, s in zip(crop_neg, crop_pos, patch_wo_center.shape)]  # type: ignore
+        sub_patch_mask = (structN2Vmask or patch_wo_center)[tuple(slices)]
+        vals.append(np.random.permutation(sub_patch[sub_patch_mask])[0])
+    return vals
 
 
 def pm_uniform_withoutCP(local_sub_patch_radius):
@@ -764,17 +891,14 @@ def pm_uniform_withoutCP(local_sub_patch_radius):
     Callable
         Function that takes (patch, coords, dims, structN2Vmask) and returns random values.
     """
-    def random_neighbor_withoutCP_uniform(patch, coords, dims, structN2Vmask=None):
-        patch_wo_center = mask_center(local_sub_patch_radius, ndims=dims)
-        vals = []
-        for coord in zip(*coords):
-            sub_patch, crop_neg, crop_pos = get_subpatch(patch, coord, local_sub_patch_radius)
-            slices = [slice(-n, s - p) for n, p, s in zip(crop_neg, crop_pos, patch_wo_center.shape)]  # type: ignore
-            sub_patch_mask = (structN2Vmask or patch_wo_center)[tuple(slices)]
-            vals.append(np.random.permutation(sub_patch[sub_patch_mask])[0])
-        return vals
+    return partial(_random_neighbor_withoutCP_uniform, local_sub_patch_radius)
 
-    return random_neighbor_withoutCP_uniform
+
+def _pixel_gauss(pixel_gauss_sigma, patch, coords, dims, structN2Vmask=None):
+    vals = []
+    for coord in zip(*coords):
+        vals.append(np.random.normal(patch[tuple(coord)], pixel_gauss_sigma))
+    return vals
 
 
 def pm_normal_additive(pixel_gauss_sigma):
@@ -791,13 +915,16 @@ def pm_normal_additive(pixel_gauss_sigma):
     Callable
         Function that takes (patch, coords, dims, structN2Vmask) and returns noisy values.
     """
-    def pixel_gauss(patch, coords, dims, structN2Vmask=None):
-        vals = []
-        for coord in zip(*coords):
-            vals.append(np.random.normal(patch[tuple(coord)], pixel_gauss_sigma))
-        return vals
+    return partial(_pixel_gauss, pixel_gauss_sigma)
 
-    return pixel_gauss
+
+def _local_gaussian(local_sub_patch_radius, patch, coords, dims, structN2Vmask=None):
+    vals = []
+    for coord in zip(*coords):
+        sub_patch, _, _ = get_subpatch(patch, coord, local_sub_patch_radius)
+        axis = tuple(range(dims))
+        vals.append(np.random.normal(np.mean(sub_patch, axis=axis), np.std(sub_patch, axis=axis)))
+    return vals
 
 
 def pm_normal_fitted(local_sub_patch_radius):
@@ -814,15 +941,14 @@ def pm_normal_fitted(local_sub_patch_radius):
     Callable
         Function that takes (patch, coords, dims, structN2Vmask) and returns sampled values.
     """
-    def local_gaussian(patch, coords, dims, structN2Vmask=None):
-        vals = []
-        for coord in zip(*coords):
-            sub_patch, _, _ = get_subpatch(patch, coord, local_sub_patch_radius)
-            axis = tuple(range(dims))
-            vals.append(np.random.normal(np.mean(sub_patch, axis=axis), np.std(sub_patch, axis=axis)))
-        return vals
+    return partial(_local_gaussian, local_sub_patch_radius)
 
-    return local_gaussian
+
+def _identity(local_sub_patch_radius, patch, coords, dims, structN2Vmask=None):
+    vals = []
+    for coord in zip(*coords):
+        vals.append(patch[coord])
+    return vals
 
 
 def pm_identity(local_sub_patch_radius):
@@ -839,13 +965,7 @@ def pm_identity(local_sub_patch_radius):
     Callable
         Function that takes (patch, coords, dims, structN2Vmask) and returns the center pixel value.
     """
-    def identity(patch, coords, dims, structN2Vmask=None):
-        vals = []
-        for coord in zip(*coords):
-            vals.append(patch[coord])
-        return vals
-
-    return identity
+    return partial(_identity, local_sub_patch_radius)
 
 
 def get_stratified_coords2D(box_size, shape):

@@ -1,25 +1,36 @@
 import copy
+import csv
 import io
+import json
 import os
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 import re
+import socket
+import subprocess
 import sys
+import threading
+import time
 import argparse
 import datetime
 import ntpath
 import yaml
+import warnings
 import torch
 import pooch
 import torch.distributed as dist
 from shutil import copyfile
 import numpy as np
 import importlib
+from importlib.resources import files
 from yacs.config import CfgNode as CN
 from typing import (
+    Any,
     Optional,
     Dict,
+    List,
+    Tuple,
     Union,
 )
 from bioimageio.spec.model.v0_5 import (
@@ -49,8 +60,9 @@ from bioimageio.spec.model.v0_5 import (
     FileDescr_dependencies,
 )
 from packaging.version import Version
-from bioimageio.spec._internal.io_basics import Sha256
+from bioimageio.spec.common import Sha256
 from bioimageio.spec import save_bioimageio_package
+from bioimageio.spec.utils import load_array
 from bioimageio.spec.dataset.v0_3 import LinkedDataset
 
 import biapy
@@ -64,6 +76,7 @@ from biapy.utils.misc import (
     setup_for_distributed,
     compute_threads_and_workers,
     load_checkpoint_file,
+    restore_std_streams_on_error,
 )
 from biapy.models.bmz_utils import (
     create_model_doc,
@@ -72,45 +85,93 @@ from biapy.models.bmz_utils import (
     get_bmz_model_info,
 )
 from biapy.models import adapt_bmz_model_kwargs
-from biapy.config.config import Config, update_dependencies
+from biapy.config.config import Config, update_dependencies, filter_cfg_to_schema, remove_job_paths
 from biapy.engine.check_configuration import (
     check_configuration,
     convert_old_model_cfg_to_current_version,
     diff_between_configs,
 )
 from biapy.utils.util import create_file_sha256sum
-from biapy.data.data_manipulation import ensure_2d_shape, ensure_3d_shape
+from biapy.data.data_manipulation import ensure_2d_shape, ensure_3d_shape, imread, to_biapy_shape
+from biapy.models.bmz_search import list_compatible_bmz_models
+from biapy.wizard.config_builder import WizardError, _check_targets, write_config
+from biapy.wizard.config_builder import build_config as build_wizard_config  # not BiaPy's build_config below
+from biapy.wizard.data_check import check_folder
 
 
 class _Tee:
-    """Write to multiple streams simultaneously (used to mirror stdout/stderr to a log file)."""
+    """
+    Replaces stdout/stderr to write to several streams at once (e.g. mirror them to a log file), but only for the
+    thread that installed it: the other threads (e.g. the program BiaPy is embedded in, which may talk to its host
+    through stdout) keep writing to the stream it replaced.
+    """
 
-    def __init__(self, *streams):
+    def __init__(self, replaced, *streams):
+        self._replaced = replaced._replaced if isinstance(replaced, _Tee) else replaced
         self._streams = streams
+        self._owner = threading.get_ident()
+
+    def redirects_current_thread(self):
+        """Whether what the current thread writes goes to BiaPy's streams (see ``_biapy_print``)."""
+        return threading.get_ident() == self._owner
+
+    def _targets(self):
+        return self._streams if self.redirects_current_thread() else (self._replaced,)
 
     def write(self, data):
-        for s in self._streams:
+        for s in self._targets():
             s.write(data)
+            s.flush()
 
     def flush(self):
-        for s in self._streams:
+        for s in self._targets():
             s.flush()
 
     def fileno(self):
-        return self._streams[0].fileno()
+        try:
+            return self._targets()[0].fileno()
+        except (AttributeError, OSError) as e:
+            raise io.UnsupportedOperation("redirected stream has no fileno") from e
 
     def isatty(self):
-        return False
+        return not self.redirects_current_thread() and self._replaced.isatty()
+
+
+GpuArg = Union[str, int, List[Union[str, int]], Tuple[Union[str, int], ...], None]
+
+
+def _normalize_gpu_arg(gpu: GpuArg) -> str:
+    """Normalize 'gpu' (str, int, or list/tuple of either) into a CUDA_VISIBLE_DEVICES-style string."""
+    if gpu is None:
+        return ""
+    if isinstance(gpu, str):
+        return gpu.strip()
+    if isinstance(gpu, int):
+        return str(gpu)
+    if isinstance(gpu, (list, tuple)):
+        return ",".join(str(g).strip() for g in gpu)
+    raise TypeError(
+        f"'gpu' must be a str, int, list or tuple (got {type(gpu).__name__}). "
+        "Examples: gpu=0, gpu='0', gpu='0,1', gpu=[0, 1]."
+    )
+
+
+def _as_file_descr(source: Any) -> Any:
+    """Wrap a path/URL as a BMZ file description (required by bioimageio.spec >= 0.5.12)."""
+    if isinstance(source, (str, Path)):
+        return {"source": source}
+    return source
 
 
 class BiaPy:
+    @restore_std_streams_on_error
     def __init__(
         self,
         config: Union[str, dict, CN],
         result_dir: Optional[str] = None,
         name: Optional[str] = "unknown_job",
         run_id: Optional[int] = 1,
-        gpu: Optional[str] = "",
+        gpu: GpuArg = "",
         world_size: Optional[int] = 1,
         local_rank: Optional[int] = -1,
         dist_on_itp: Optional[bool] = False,
@@ -142,8 +203,10 @@ class BiaPy:
         run_id: int, optional
             Run number of the same job. Defaults to 1.
 
-        gpu: str, optional
-            GPU number according to 'nvidia-smi' command. Defaults to None.
+        gpu: str, int, list or tuple, optional
+            GPU number(s) according to 'nvidia-smi' command, or "mps" for Apple Silicon. Accepts
+            a single value (``0`` or ``"0"``) or multiple (``"0,1"``, ``[0, 1]``, ``(0, 1)``).
+            Defaults to "" (CPU).
 
         world_size: int, optional
             Number of distributed processes. Defaults to 1.
@@ -178,6 +241,12 @@ class BiaPy:
         """
         self.verbose = bool(verbose)
 
+        # Real console streams, captured before anything redirects them. Used instead of
+        # sys.__stdout__/__stderr__ so output reaches Jupyter's live OutStream, not just the
+        # process-level stream (which a notebook cell doesn't render until it's closed/flushed).
+        self._console_stdout = sys.stdout
+        self._console_stderr = sys.stderr
+
         # Third instantiation option: a model checkpoint as the configuration source. A BiaPy
         # '.pth' embeds the whole configuration, so the workflow is rebuilt from it (see
         # BiaPy.load_workflow_from_model for BMZ ids). '.safetensors' has no embedded config.
@@ -210,7 +279,7 @@ class BiaPy:
             result_dir=result_dir,
             name=name,
             run_id=run_id,
-            gpu=gpu,
+            gpu=_normalize_gpu_arg(gpu),
             world_size=world_size,
             local_rank=local_rank,
             dist_on_itp=dist_on_itp,
@@ -253,11 +322,11 @@ class BiaPy:
         # the console, so building the workflow is silent.
         _early_buf = io.StringIO()
         if self.verbose:
-            sys.stdout = _Tee(sys.__stdout__, _early_buf)
-            sys.stderr = _Tee(sys.__stderr__, _early_buf)
+            sys.stdout = _Tee(sys.stdout, self._console_stdout, _early_buf)
+            sys.stderr = _Tee(sys.stderr, self._console_stderr, _early_buf)
         else:
-            sys.stdout = _Tee(_early_buf)
-            sys.stderr = _Tee(_early_buf)
+            sys.stdout = _Tee(sys.stdout, _early_buf)
+            sys.stderr = _Tee(sys.stderr, _early_buf)
 
         print("Date     : {}".format(now.strftime("%Y-%m-%d %H:%M:%S")))
         print("Arguments: {}".format(self.args))
@@ -303,15 +372,21 @@ class BiaPy:
         cfg_manager._C.merge_from_list(opts)
         self.cfg: CN = cfg_manager.get_cfg_defaults()
 
-        # Back up in-memory configs once fully resolved (mirrors the copyfile done for paths)
+        # Back up in-memory configs once fully resolved (mirrors the copyfile done for paths).
+        # The output locations derived from this job are left out, so running the backup again
+        # with another result_dir/name writes there instead of into this job's folders.
         if self.save_files and is_main_process() and not isinstance(self.args.config, str):
+            cfg_backup = filter_cfg_to_schema(
+                self._load_raw_config(self.cfg), Config(self.job_dir, self.job_identifier).get_cfg_defaults()
+            )
+            remove_job_paths(cfg_backup, self.job_dir, self.job_identifier)
             with open(self.cfg_file, "w", encoding="utf8") as stream:
-                stream.write(self.cfg.dump())
+                yaml.safe_dump(cfg_backup, stream, default_flow_style=False)
 
         # Rank is settled: on rank 0 open the log file (unless disabled) and flush the buffer
         # into it. In verbose mode the buffer was already shown live on the console.
-        sys.stdout = sys.__stdout__
-        sys.stderr = sys.__stderr__
+        sys.stdout = self._console_stdout
+        sys.stderr = self._console_stderr
         if self.save_files and is_main_process():
             logs_dir = self.cfg.LOG.LOG_DIR
             os.makedirs(logs_dir, exist_ok=True)
@@ -352,6 +427,7 @@ class BiaPy:
             f"world_size={get_world_size()}"
         )
         
+        merge_bmz_workflow_options(self.cfg)
         check_configuration(self.cfg, self.job_identifier)
         print("Configuration details:")
         print(self.cfg)
@@ -385,9 +461,11 @@ class BiaPy:
         :meth:`update_config` calls it again to refresh that state. Expects a defrosted ``cfg``.
         """
         workflowname = str(self.cfg.PROBLEM.TYPE).lower()
-        # Membrane repair lives in its own module (Membrane_Repair_Workflow), not image_to_image.py.
-        if self.cfg.PROBLEM.TYPE == "IMAGE_TO_IMAGE" and self.cfg.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ENABLE:
+        # Membrane repair lives in its own module (Membrane_Repair_Workflow, an Instance_Segmentation_Workflow).
+        if self.cfg.PROBLEM.TYPE == "INSTANCE_SEG" and self.cfg.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ENABLE:
             workflowname = "membrane_repair"
+        if self.cfg.PROBLEM.TYPE == "INSTANCE_SEG" and self.cfg.PROBLEM.TRACKING.ENABLE:
+            workflowname = "tracking"
         mdl = importlib.import_module("biapy.engine." + workflowname)
         names = [x for x in mdl.__dict__ if not x.startswith("_")]
         globals().update({k: getattr(mdl, k) for k in names})
@@ -420,18 +498,17 @@ class BiaPy:
         log = self._stdout_log_file
         if mirror_console:
             extra = [log] if log is not None else []
-            sys.stdout = _Tee(sys.__stdout__, *extra)
-            sys.stderr = _Tee(sys.__stderr__, *extra)
+            sys.stdout = _Tee(sys.stdout, self._console_stdout, *extra)
+            sys.stderr = _Tee(sys.stderr, self._console_stderr, *extra)
         else:
             target = log if log is not None else self._null_sink()
-            sys.stdout = _Tee(target)
-            sys.stderr = _Tee(target)
+            sys.stdout = _Tee(sys.stdout, target)
+            sys.stderr = _Tee(sys.stderr, target)
 
-    @staticmethod
-    def _restore_std_streams():
+    def _restore_std_streams(self):
         """Give stdout/stderr back to the real console."""
-        sys.stdout = sys.__stdout__
-        sys.stderr = sys.__stderr__
+        sys.stdout = self._console_stdout
+        sys.stderr = self._console_stderr
 
     @contextmanager
     def _run_output(self, mirror_console: bool = True):
@@ -738,6 +815,8 @@ class BiaPy:
             # merge_from_list validates key names/types and raises a clear error on typos.
             self.cfg.merge_from_list(opts)
             update_dependencies(self.cfg)
+            if any(str(k).startswith("MODEL.") for k in merged):
+                merge_bmz_workflow_options(self.cfg)
             if check:
                 check_configuration(self.cfg, self.job_identifier)
             if rebuild:
@@ -803,8 +882,6 @@ class BiaPy:
         if not os.path.isfile(source):
             raise FileNotFoundError("Checkpoint file not found: {}".format(source))
 
-        from biapy.config.config import Config as _Config
-
         checkpoint = load_checkpoint_file(source, map_location="cpu")
         if "cfg" not in checkpoint:
             raise ValueError(
@@ -813,11 +890,12 @@ class BiaPy:
                 "pass it to BiaPy(...) instead.".format(source)
             )
 
-        defaults = _Config("load_workflow", "load_workflow").get_cfg_defaults()
-        cfg_dict = _filter_cfg_to_schema(cls._load_raw_config(checkpoint["cfg"]), defaults)
-        # Drop the embedded PATHS (they point to the original training job) so they are
-        # re-derived from the new result_dir/name at construction time.
-        cfg_dict.pop("PATHS", None)
+        defaults = Config("load_workflow", "load_workflow").get_cfg_defaults()
+        cfg_dict = filter_cfg_to_schema(cls._load_raw_config(checkpoint["cfg"]), defaults)
+        # Drop the embedded output and log locations (they point to the original training job,
+        # e.g. '/content/...' when trained on Colab) so they are re-derived from the new
+        # result_dir/name at construction time.
+        remove_job_paths(cfg_dict)
         _deep_merge(
             cfg_dict,
             {
@@ -881,6 +959,7 @@ class BiaPy:
             "TEST": {"ENABLE": True},
             "DATA": {"TEST": {"LOAD_GT": False, "USE_VAL_AS_TEST": False}},
         }
+        # The model's instance channels, classes... are set by the constructor (merge_bmz_workflow_options)
         return cls(cfg_dict, **run_kwargs)
 
     def train(self):
@@ -932,7 +1011,7 @@ class BiaPy:
         #     print(f"[Rank {get_rank()} ({os.getpid()})] Process waiting (test finished) . . . ")
         #     self.wait_and_stop_ddp()
 
-    def predict(self, image, gt=None, return_prediction=True, verbose=False):
+    def predict(self, image, gt=None, return_prediction=True, verbose=False, output=None):
         """
         Run inference over an in-memory image (NumPy array) without writing it to disk.
 
@@ -957,12 +1036,29 @@ class BiaPy:
             When ``True``, show BiaPy's inference output on the console. Defaults to ``False``
             so repeated predictions stay quiet (output still goes to the log file if enabled).
 
+        output : str or list of str, optional
+            Which output to return, by name:
+
+            - ``"raw"``: the model's output (e.g. class probabilities, the instance channels,
+              the denoised image).
+            - ``"final"``: the workflow's result: classes (semantic segmentation), instances
+              (instance segmentation), the points as a ``pandas.DataFrame`` (detection) or the
+              class (classification).
+            - ``"post"``: the post-processed prediction (only if post-processing is enabled).
+
+            A list returns a dict ``{name: output}`` with the outputs of the list the workflow
+            produced. ``None`` (default) returns the last output produced, the most processed one.
+
         Returns
         -------
-        NDArray or None
-            The predicted output array (batch axis dropped for the single image) when
-            ``return_prediction`` is ``True``, otherwise ``None``.
+        NDArray, pandas.DataFrame, int, dict or None
+            The output(s) asked for (images as BiaPy writes them to disk, ``(Y, X, C)`` in 2D and
+            ``(Z, Y, X, C)`` in 3D) when ``return_prediction`` is ``True``, otherwise ``None``.
         """
+        names = [output] if isinstance(output, str) else list(output or [])
+        unknown = [n for n in names if n not in ("raw", "final", "post")]
+        if unknown:
+            raise ValueError(f"Unknown output {unknown}: choose among 'raw', 'final' and 'post'.")
         # Output-dir requirements: writing results to disk (return_prediction=False) or a
         # workflow that must write intermediate files (synapse detection / by-chunks).
         if not return_prediction:
@@ -999,18 +1095,25 @@ class BiaPy:
             print("WARNING: 'predict' did not capture any prediction to return.")
             return None
 
-        chosen = None
-        for role in ("post", "raw"):
-            match = [e["data"] for e in preds if e.get("role") == role]
-            if match:
-                chosen = match[-1]
-                break
-        if chosen is None:
-            chosen = preds[-1]["data"]
+        def single(data):  # without the batch axis: one image was predicted
+            return data[0] if isinstance(data, np.ndarray) and data.ndim >= 1 and data.shape[0] == 1 else data
 
-        if isinstance(chosen, np.ndarray) and chosen.ndim >= 1 and chosen.shape[0] == 1:
-            chosen = chosen[0]
-        return chosen
+        if output is None:
+            return single(preds[-1]["data"])
+        produced = {e["role"]: single(e["data"]) for e in preds}  # the last of each
+        if isinstance(output, str):
+            if output not in produced:
+                raise ValueError(f"This workflow gave no '{output}' output (it gave: {', '.join(produced)}).")
+            return produced[output]
+        return {n: produced[n] for n in names if n in produced}
+
+    def _bmz_output_channel_names(self, n: int) -> List[str]:
+        """Output channel names of the BMZ export: BiaPy's channel codes in instance segmentation, else 'channel<i>'."""
+        if self.cfg.PROBLEM.TYPE == "INSTANCE_SEG":
+            codes = [c for c in self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS if c not in ["I", "We", "Sk"]]
+            if len(codes) == n and len(set(codes)) == n:
+                return codes
+        return [f"channel{i}" for i in range(n)]
 
     def export_model_to_bmz(
         self,
@@ -1316,13 +1419,18 @@ class BiaPy:
                         "There is no information about covers. You can: 1) provide it using bmz_config['covers'] or run the training phase, by calling train() or run_job() functions, so a cover can be generated."
                     )
 
-        # Add percentile norm
+        # bioimageio.core computes every preprocessing statistic on the raw input, while BiaPy computes the
+        # normalization ones on the clipped data. For 'scale_range' that is equivalent to using the percentiles
+        # max(q_lo, clip_lo) and min(q_hi, clip_hi) of the raw input.
         preprocessing = []
         axes = list("zyx") if self.cfg.PROBLEM.NDIM == "3D" else list("yx")
-        if self.cfg.DATA.NORMALIZATION.PERC_CLIP.ENABLE:
-            min_percentile = max(self.cfg.DATA.NORMALIZATION.PERC_CLIP.LOWER_PERC, 0)
-            max_percentile = min(self.cfg.DATA.NORMALIZATION.PERC_CLIP.UPPER_PERC, 100)
+        norm_cfg = self.cfg.DATA.NORMALIZATION
+        clip_percentiles = None
+        if norm_cfg.PERC_CLIP.ENABLE:
+            min_percentile = max(norm_cfg.PERC_CLIP.LOWER_PERC, 0)
+            max_percentile = min(norm_cfg.PERC_CLIP.UPPER_PERC, 100)
             if min_percentile != 0 or max_percentile != 100:
+                clip_percentiles = (min_percentile, max_percentile)
                 preprocessing.append(
                     {
                         "id": "clip",
@@ -1334,19 +1442,19 @@ class BiaPy:
                     }
                 )
             else:
-                lower_value = self.cfg.DATA.NORMALIZATION.PERC_CLIP.LOWER_VALUE
-                upper_value = self.cfg.DATA.NORMALIZATION.PERC_CLIP.UPPER_VALUE
-                if lower_value != -1 or upper_value != -1:
-                    preprocessing.append(
-                        {
-                            "id": "clip",
-                            "kwargs": {
-                                "max_value": upper_value if upper_value != -1 else None,
-                                "min_value": lower_value if lower_value != -1 else None,
-                                "axes": axes,
-                            },
-                        }
-                    )
+                # BMZ's clip takes a single value for all channels
+                clip_values = {}
+                for key, values in [("min", norm_cfg.PERC_CLIP.LOWER_VALUE), ("max", norm_cfg.PERC_CLIP.UPPER_VALUE)]:
+                    values = [v for v in values if v != -1]
+                    if len(set(values)) > 1:
+                        raise ValueError(
+                            "BMZ export does not support a different clipping value per channel "
+                            f"('DATA.NORMALIZATION.PERC_CLIP.{'LOWER' if key == 'min' else 'UPPER'}_VALUE')"
+                        )
+                    if values:
+                        clip_values[key] = float(values[0])
+                if clip_values:
+                    preprocessing.append({"id": "clip", "kwargs": clip_values})
 
         if self.cfg.DATA.NORMALIZATION.TYPE == "div":
             max_val = 255
@@ -1367,12 +1475,17 @@ class BiaPy:
                     }
                 )
         elif self.cfg.DATA.NORMALIZATION.TYPE == "scale_range":
+            min_percentile = norm_cfg.SCALE_RANGE.LOWER_PERC
+            max_percentile = norm_cfg.SCALE_RANGE.UPPER_PERC
+            if clip_percentiles is not None:
+                min_percentile = max(min_percentile, clip_percentiles[0])
+                max_percentile = min(max_percentile, clip_percentiles[1])
             preprocessing.append(
                 {
                     "id": "scale_range",
                     "kwargs": {
-                        "max_percentile": 100,
-                        "min_percentile": 0,
+                        "max_percentile": max_percentile,
+                        "min_percentile": min_percentile,
                         "axes": axes,
                     },
                 }
@@ -1382,17 +1495,24 @@ class BiaPy:
             custom_std = self.cfg.DATA.NORMALIZATION.ZERO_MEAN_UNIT_VAR.STD_VAL
 
             if custom_mean != [-1] and custom_std != [-1]:
-                preprocessing.append(
-                    {
-                        "id": "fixed_zero_mean_unit_variance",
-                        "kwargs": {
-                            "mean": [custom_mean],
-                            "std": [custom_std],
-                            "axis": "channel",
-                        },
+                if len(custom_mean) == 1 and len(custom_std) == 1:
+                    fixed_kwargs = {"mean": float(custom_mean[0]), "std": float(custom_std[0])}
+                else:
+                    fixed_kwargs = {
+                        "mean": [float(v) for v in custom_mean],
+                        "std": [float(v) for v in custom_std],
+                        "axis": "channel",
                     }
-                )
+                preprocessing.append({"id": "fixed_zero_mean_unit_variance", "kwargs": fixed_kwargs})
             else:
+                if preprocessing:
+                    # No exact equivalent: there is no BMZ op computing statistics after a clip
+                    warnings.warn(
+                        "Clipping + per-image 'zero_mean_unit_variance' is exported as BMZ 'clip' + "
+                        "'zero_mean_unit_variance', but bioimageio.core computes the mean/std on the unclipped image "
+                        "while BiaPy uses the clipped one, so other BMZ consumers will normalize differently (and the "
+                        "package's reproducibility test may report a mismatch)."
+                    )
                 preprocessing.append(
                     {
                         "id": "zero_mean_unit_variance",
@@ -1463,7 +1583,7 @@ class BiaPy:
             else:
                 output_axes = [
                     BatchAxis(size=1),
-                    ChannelAxis(channel_names=[Identifier("channel" + str(i)) for i in range(test_output.shape[1])]),
+                    ChannelAxis(channel_names=[Identifier(n) for n in self._bmz_output_channel_names(test_output.shape[1])]),
                 ]
                 if self.cfg.PROBLEM.NDIM == "3D":
                     if test_output.shape[test_output.ndim-3] >= 20:
@@ -1638,6 +1758,11 @@ class BiaPy:
                 else:
                     outputs.append(output)
 
+            # The weights exported are the trained ones (see below), so the original test output, produced with the
+            # original weights, is replaced by BiaPy's prediction over the original test input
+            if self.workflow.checkpoint_path is not None:
+                outputs = self._bmz_test_outputs_of_trained_model(inputs, outputs, building_dir)
+
         # Name of the model
         if not reuse_original_bmz_config:
             model_name = bmz_cfg["model_name"]
@@ -1732,7 +1857,8 @@ class BiaPy:
         else:
             doc = self.workflow.bmz_config["original_bmz_config"].documentation
 
-        # Cite
+        # Cite: the ones given (or the original model's), then the works to cite for this configuration
+        # (biapy/citations/references.yaml: BiaPy, the architecture, the methods used...) that are not there yet
         citations = []
         if not reuse_original_bmz_config:
             for cite in bmz_cfg["cite"]:
@@ -1755,15 +1881,22 @@ class BiaPy:
                 else:
                     citations.append(cite)
 
-        # Add BiaPy citation if it's not there
-        if not any([True for cite in citations if "biapy" in cite.text.lower()]):
-            citations.append(
-                CiteEntry(
-                    text="BiaPy: accessible deep learning on bioimages",
-                    doi=Doi("10.1038/s41592-025-02699-y"),
-                    url=HttpUrl("https://www.nature.com/articles/s41592-025-02699-y"),
-                )
-            )
+        from biapy.citations import get_citations
+
+        cited = {(str(c.doi).lower() if c.doi else c.text.lower()) for c in citations}
+        for c in get_citations(self.cfg, for_model=True):
+            if (c.doi or c.title.lower()) in cited or c.title.lower() in cited:
+                continue
+            # The title as the text: BiaPy's own is how the Model Zoo models trained with BiaPy are recognized
+            # (biapy.models.is_biapy_model)
+            args = dict(text=c.title)
+            if c.doi:
+                args["doi"] = Doi(c.doi)
+            elif c.url:
+                args["url"] = HttpUrl(c.url)
+            else:
+                continue
+            citations.append(CiteEntry(**args))
 
         # Cover
         covers = []
@@ -1775,14 +1908,28 @@ class BiaPy:
         ):
             covers = self.workflow.bmz_config["original_bmz_config"].covers
         else:  # create_model_cover
+            cover_gt = self.workflow.bmz_config["cover_gt"]
             cover_path = create_model_cover(
                 self.workflow.bmz_config["cover_raw"], 
-                self.workflow.bmz_config["cover_gt"], 
+                cover_gt, 
                 building_dir, 
                 is_3d=self.cfg.PROBLEM.NDIM == "3D", 
                 workflow=workflow,
+                channel_names=(
+                    self._bmz_output_channel_names(cover_gt.shape[-1]) if isinstance(cover_gt, np.ndarray) else None
+                ),
             )
             covers.append(Path(cover_path))
+
+        def _checkpoint_state_dict():
+            """Weights of ``self.workflow.checkpoint_path``, isolating the model's state dict if it is a full checkpoint."""
+            state_dict_source = Path(self.workflow.checkpoint_path)
+            checkpoint = load_checkpoint_file(state_dict_source, map_location="cpu")
+            if "model" in checkpoint:
+                state_dict_source = os.path.join(building_dir, "checkpoint.pth")
+                os.makedirs(building_dir, exist_ok=True)
+                torch.save(checkpoint["model"], state_dict_source)
+            return state_dict_source
 
         # Weights + architecture
         # If it's a BiaPy model
@@ -1814,15 +1961,8 @@ class BiaPy:
                 callable=self.workflow.bmz_config["callable_model"],
                 kwargs=model_kwargs,
             )
-            state_dict_source = Path(self.workflow.checkpoint_path)
+            state_dict_source = _checkpoint_state_dict()
             state_dict_sha256 = None
-
-            # Isolate pytorch_state_dict from checkpoint
-            checkpoint = load_checkpoint_file(state_dict_source, map_location="cpu")
-            if "model" in checkpoint:
-                state_dict_source = os.path.join(building_dir, "checkpoint.pth")
-                os.makedirs(building_dir, exist_ok=True)
-                torch.save(checkpoint["model"], state_dict_source)
 
             # Only if timm is required we create the env file
             if any([x for x in self.workflow.bmz_config["all_import_lines"] if "timm" in x]):
@@ -1835,6 +1975,11 @@ class BiaPy:
                 self.workflow.bmz_config["original_bmz_config"],
                 original_model_version,
             )
+            # Keep the original architecture, but if the model was trained (fine-tuned) export those weights
+            # instead of the original ones
+            if self.workflow.checkpoint_path is not None:
+                state_dict_source = _checkpoint_state_dict()
+                state_dict_sha256 = None
 
         # Only exporting in pytorch_state_dict
         pytorch_state_dict = PytorchStateDictWeightsDescr(
@@ -1867,7 +2012,7 @@ class BiaPy:
             authors=authors,
             cite=citations,
             license=license,
-            documentation=doc,  # type: ignore
+            documentation=_as_file_descr(doc),  # type: ignore
             git_repo=HttpUrl("https://github.com/BiaPyX/BiaPy"),
             inputs=inputs,
             outputs=outputs,
@@ -1876,7 +2021,7 @@ class BiaPy:
                 # torchscript,
             ),
             tags=tags,
-            covers=covers,
+            covers=[_as_file_descr(c) for c in covers],
             maintainers=maintainers,
             training_data=dataset_id,
             version=version,  # type: ignore
@@ -1899,6 +2044,111 @@ class BiaPy:
         )
 
         print("FINISHED JOB {} !!".format(self.job_identifier))
+
+    def _bmz_test_outputs_of_trained_model(self, inputs: List, outputs: List, building_dir: str) -> List:
+        """
+        Replace the test tensor of ``outputs`` with the prediction of the current (trained) model over the test
+        input of ``inputs``, made as BiaPy makes the BMZ test output. Used when the original BMZ description of a
+        model is reused but its weights were trained afterwards (fine-tuning).
+
+        Parameters
+        ----------
+        inputs : list of InputTensorDescr
+            Input descriptions of the model to export.
+
+        outputs : list of OutputTensorDescr
+            Output descriptions of the model to export.
+
+        building_dir : str
+            Directory where the new test output is saved.
+
+        Returns
+        -------
+        outputs : list of OutputTensorDescr
+            ``outputs`` with the new test tensor.
+        """
+        if len(inputs) != 1 or len(outputs) != 1:
+            raise ValueError(
+                "Exporting a trained BMZ model reusing its original description is only supported for models with "
+                "one input and one output"
+            )
+        torch_axes = ["batch", "channel"] + (["z", "y", "x"] if self.cfg.PROBLEM.NDIM == "3D" else ["y", "x"])
+
+        # Original test input in Torch axes order, adding the batch/channel axes if it has none
+        img = load_array(inputs[0].test_tensor)
+        in_axes = [str(a.id) for a in inputs[0].axes]
+        for axis in torch_axes:
+            if axis not in in_axes:
+                img = np.expand_dims(img, -1)
+                in_axes.append(axis)
+        img = img.transpose([in_axes.index(a) for a in torch_axes])
+
+        # Prediction in the axes order of the output, without the axes it does not have
+        pred = self.workflow.predict_bmz_sample(img)
+        out_axes = [str(a.id) for a in outputs[0].axes]
+        pred = pred.squeeze(tuple(i for i, a in enumerate(torch_axes) if a not in out_axes))
+        kept_axes = [a for a in torch_axes if a in out_axes]
+        pred = pred.transpose([kept_axes.index(a) for a in out_axes])
+
+        original_shape = load_array(outputs[0].test_tensor).shape
+        if pred.shape != original_shape:
+            raise ValueError(
+                f"The prediction of the original BMZ test input has shape {pred.shape} but the original test output "
+                f"{original_shape}, so the test output of the trained model can not be created"
+            )
+        test_output_path = os.path.join(building_dir, "test-output.npy")
+        os.makedirs(building_dir, exist_ok=True)
+        np.save(test_output_path, pred)
+        return [outputs[0].model_copy(update={"test_tensor": FileDescr(source=Path(test_output_path))})]
+
+    def citations(self) -> List[Dict[str, Any]]:
+        """
+        Works to cite for this job (BiaPy, the model architecture, the methods used...), from
+        ``biapy/citations/references.yaml``, and the references of the BioImage Model Zoo model it uses, if any.
+        Each one as a dict (see :meth:`biapy.citations.Citation.to_dict`).
+        """
+        from biapy.citations import get_citations
+
+        return [c.to_dict() for c in get_citations(self.cfg, extra=self._bmz_model_citations())]
+
+    def save_citations(self):
+        """Writes the works to cite for this job (CITATIONS.md and citations.bib) in its results folder and lists them."""
+        try:
+            from biapy.citations import citations_summary, get_citations, write_citations
+
+            out_dir = self.cfg.PATHS.RESULT_DIR.PATH
+            if self.save_files:
+                citations = write_citations(self.cfg, out_dir, extra=self._bmz_model_citations())
+                where = " (details in {})".format(os.path.join(out_dir, "CITATIONS.md"))
+            else:
+                citations = get_citations(self.cfg, extra=self._bmz_model_citations())
+                where = ""
+            print("If you use these results in your work, please cite{}:\n{}".format(where, citations_summary(citations)))
+        except Exception as e:
+            print("WARNING: could not gather the works to cite for this job ({})".format(e))
+
+    def _bmz_model_citations(self) -> List[Dict[str, Any]]:
+        """References of the BioImage Model Zoo model the job uses (none for BiaPy's own models)."""
+        bmz_config = getattr(getattr(self, "workflow", None), "bmz_config", None) or {}
+        if "original_bmz_config" not in bmz_config:
+            return []
+        model_id = self.cfg.MODEL.BMZ.SOURCE_MODEL_ID
+        out = []
+        for cite in getattr(bmz_config["original_bmz_config"], "cite", None) or []:
+            text = getattr(cite, "text", None)
+            if text:
+                out.append(
+                    {
+                        "text": str(text),
+                        "doi": str(cite.doi) if getattr(cite, "doi", None) else None,
+                        "url": str(cite.url) if getattr(cite, "url", None) else None,
+                        "reason": "Pretrained model from the BioImage Model Zoo: its own references",
+                        # Shown together: their texts are often just their roles (e.g. "training library", "data")
+                        "group": "The references of the BioImage Model Zoo model '{}'".format(model_id),
+                        "group_url": "https://bioimage.io/#/artifacts/{}".format(model_id),
+                    }
+                )
+        return out
 
     def wait_and_stop_ddp(self):
         if is_dist_avail_and_initialized():
@@ -1935,11 +2185,14 @@ class BiaPy:
         # # Wait until the main process is done
         # self.wait_and_stop_ddp()
 
+        if is_main_process():
+            self.save_citations()
+
         print("FINISHED JOB {} !!".format(self.job_identifier))
 
         if self._stdout_log_file is not None:
-            sys.stdout = sys.__stdout__
-            sys.stderr = sys.__stderr__
+            sys.stdout = self._console_stdout
+            sys.stderr = self._console_stderr
             self._stdout_log_file.flush()
             self._stdout_log_file.close()
             self._stdout_log_file = None
@@ -1962,6 +2215,47 @@ VALID_WORKFLOWS = [
 ]
 
 
+def _check_workflow_and_ndim(workflow: str, ndim: str, ndim_name: str = "ndim", allow_all: bool = False) -> tuple:
+    """
+    ``workflow`` and ``ndim`` upper-cased, checked against :data:`VALID_WORKFLOWS` and 2D/3D ("all" too, for both,
+    if ``allow_all``). ``ndim_name`` is the name of the argument in the error message.
+    """
+    workflow, ndim = str(workflow).upper(), str(ndim).upper()
+    workflows = VALID_WORKFLOWS + (["ALL"] if allow_all else [])
+    ndims = ["2D", "3D"] + (["ALL"] if allow_all else [])
+    if workflow not in workflows:
+        raise ValueError("'workflow' must be one of {}. Provided: {}".format(workflows, workflow))
+    if ndim not in ndims:
+        raise ValueError("'{}' must be one of {}. Provided: {}".format(ndim_name, ndims, ndim))
+    return workflow, ndim
+
+
+# Folder (and file name suffix) of each workflow's basic templates in biapy/config/templates,
+# e.g. semantic_segmentation/2d_semantic_segmentation.yaml
+TEMPLATE_NAMES = {
+    "SEMANTIC_SEG": "semantic_segmentation",
+    "INSTANCE_SEG": "instance_segmentation",
+    "CLASSIFICATION": "classification",
+    "DETECTION": "detection",
+    "DENOISING": "denoising",
+    "SUPER_RESOLUTION": "super-resolution",
+    "SELF_SUPERVISED": "self-supervised",
+    "IMAGE_TO_IMAGE": "image-to-image",
+}
+
+
+def list_workflows() -> List[str]:
+    """
+    List the workflows available in BiaPy, i.e. the values ``PROBLEM.TYPE`` can take.
+
+    Returns
+    -------
+    list of str
+        The workflows, e.g. ``["SEMANTIC_SEG", "INSTANCE_SEG", ...]``.
+    """
+    return list(VALID_WORKFLOWS)
+
+
 def _deep_merge(base: dict, override: dict) -> dict:
     """Recursively merge ``override`` into ``base`` in-place (nested dicts merged) and return ``base``."""
     for k, v in override.items():
@@ -1972,24 +2266,28 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return base
 
 
-def _filter_cfg_to_schema(cfg_dict: dict, schema: CN) -> dict:
+def merge_bmz_workflow_options(cfg: CN):
     """
-    Keep only the keys of ``cfg_dict`` that exist in the ``schema`` CfgNode (recursively).
+    With a BioImage Model Zoo model (``MODEL.SOURCE: bmz``), set in ``cfg`` the options of its RDF that define the
+    workflow (e.g. the instance channels, ``DATA.N_CLASSES``), which the workflow imposes anyway when it is built. The
+    configuration is checked before that, and the user's values or the defaults (e.g. 'B'+'C' channels with their
+    empty watershed options) may not pass the check.
 
-    Used to drop runtime-derived keys (e.g. ``PATHS.TEST_FULL_GT_H5``) that a saved config
-    embeds but that are not part of the default configuration schema, so it can be merged
-    back cleanly.
+    Parameters
+    ----------
+    cfg : YACS configuration
+        Configuration to update (not frozen).
     """
-    out = {}
-    for k, v in cfg_dict.items():
-        if k not in schema:
-            continue
-        sv = schema[k]
-        if isinstance(v, dict) and isinstance(sv, CN):
-            out[k] = _filter_cfg_to_schema(v, sv)
-        else:
-            out[k] = v
-    return out
+    if cfg.MODEL.SOURCE != "bmz" or not cfg.MODEL.BMZ.SOURCE_MODEL_ID:
+        return
+    from biapy.models import check_bmz_args
+
+    _, opts, _ = check_bmz_args(cfg.MODEL.BMZ.SOURCE_MODEL_ID, cfg)
+    cfg.merge_from_list(
+        [x for key, val in opts.items() if key.startswith("PROBLEM.") or key == "DATA.N_CLASSES" for x in (key, val)]
+    )
+    # Paths named after the channels, among others
+    update_dependencies(cfg)
 
 
 def build_config(
@@ -2040,13 +2338,7 @@ def build_config(
     dict
         Configuration overrides ready to be passed to :class:`BiaPy`.
     """
-    workflow = str(workflow).upper()
-    if workflow not in VALID_WORKFLOWS:
-        raise ValueError("'workflow' must be one of {}. Provided: {}".format(VALID_WORKFLOWS, workflow))
-
-    dims = str(dims).upper()
-    if dims not in ["2D", "3D"]:
-        raise ValueError("'dims' must be either '2D' or '3D'. Provided: {}".format(dims))
+    workflow, dims = _check_workflow_and_ndim(workflow, dims, ndim_name="dims")
 
     phase = str(phase).lower()
     if phase not in ["train", "test", "both"]:
@@ -2080,3 +2372,1402 @@ def build_config(
         _deep_merge(cfg, copy.deepcopy(extra_config))
 
     return cfg
+
+
+def validate_config(config: Union[str, dict, CN], check_data_paths: bool = True) -> CN:
+    """
+    Validate a BiaPy configuration without running anything.
+
+    Parameters
+    ----------
+    config: str or dict or CfgNode
+        Path to a YAML config file, or a dict/CfgNode with the confguration.
+    
+    check_data_paths: bool, optional
+        If True, check that the data paths exist. Default: True.
+
+    Returns
+    -------
+    CfgNode
+        The validated configuration.
+
+    Raises
+    ------
+    ValueError, AssertionError, FileNotFoundError, KeyError
+        If the configuration is not valid; the message names the wrong key.
+    """
+    raw_cfg = BiaPy._load_raw_config(config)
+
+    cfg_manager = Config("validate", "validate")
+    cfg_manager._C.merge_from_other_cfg(CN(convert_old_model_cfg_to_current_version(raw_cfg)))
+    update_dependencies(cfg_manager)
+
+    cfg = cfg_manager.get_cfg_defaults()
+    merge_bmz_workflow_options(cfg)
+    check_configuration(cfg, "validate", check_data_paths=check_data_paths)
+    return cfg
+
+
+def _targets_required(cfg: CN) -> bool:
+    """Whether the workflow reads targets from DATA.*.GT_PATH (the rule of check_configuration's data path checks)."""
+    if cfg.PROBLEM.TYPE in ["CLASSIFICATION", "SELF_SUPERVISED"]:
+        return False
+    if cfg.PROBLEM.TYPE == "DENOISING":
+        # Supervised denoising needs targets; unsupervised does not
+        loss_type_upper = [str(n).upper() for n in cfg.LOSS.TYPE]
+        return cfg.PROBLEM.DENOISING.LOAD_GT_DATA or "BCE" in loss_type_upper or "HINGE" in loss_type_upper 
+    return True
+
+
+def _check_folders(
+    to_check: list, 
+    workflow: str, 
+    ndim: str, 
+    percentage: float, 
+    tracking: bool = False, 
+    upscaling: tuple = None,
+    answers: dict = None,
+) -> tuple:
+    """
+    Check each ``(key, folder, data_path)`` as the wizard does: each folder with ``check_folder`` (the other raw
+    images with the channels of the training ones, which come first), then each raw
+    image against its target with ``_check_targets`` (same number of files and matching shapes; in
+    super-resolution, the targets ``upscaling`` times the raw images, or the first pair's factor if None). 
+    ``answers``, if given, gets what the wizard needs to build a configuration from the data: each folder under its
+    variable, and ``data_constraints`` and ``sample_info`` of all the folders.
+    Returns the report of :func:`check_data` (``ok`` still to be set) and the upscaling (or None).
+    """
+    report = {"ok": True, "errors": [], "warnings": [], "folders": {}}
+    constraints = {}  # all the folders' constraints together, as the wizard keeps them in its answers
+    train_channels = None  # the other raw images (validation, test) must have the training images' channels
+    for key, folder, data_path in to_check:
+        res = check_folder(folder, key, workflow, ndim, percentage=percentage, data_path=data_path, tracking=tracking,
+                           train_channels=None if key == "DATA.TRAIN.PATH" else train_channels)
+        found = res["data_constraints"]
+        if key == "DATA.TRAIN.PATH" and not res["error"]:
+            train_channels = found.get("DATA.PATCH_SIZE_C")
+        report["folders"][key] = {
+            "folder": folder,
+            "n_files": found.get(key),
+            "channels": found.get("DATA.PATCH_SIZE_C"),
+            "classes": found.get("DATA.N_CLASSES"),
+        }
+        if res["error"]:
+            report["errors"].append(f"{key}: {res['error_message']}")
+        else:
+            constraints.update(found)
+            if answers is not None:  # what the wizard needs to build a configuration from the data
+                answers[key] = folder
+                answers["sample_info"][key] = res["sample_info"]
+    if answers is not None:
+        answers["data_constraints"] = constraints
+
+    # Each raw image against its target, in the phases whose folders could be read
+    for phase in dict.fromkeys(key.split(".")[1] for key, _, _ in to_check):
+        if f"DATA.{phase}.PATH" in constraints and f"DATA.{phase}.GT_PATH" in constraints:
+            try:
+                upscaling = _check_targets(workflow, phase, constraints, upscaling)
+            except WizardError as e:
+                report["errors"].append(str(e))
+    return report, upscaling
+
+
+def check_data(config: Union[str, dict, CN], percentage: float = 100) -> dict:
+    """
+    Check that the data of a BiaPy configuration can be used by its workflow, without running anything.
+
+    The configuration is read (and validated) with :func:`validate_config`. Then the data folders the job would read
+    are checked as the wizard does: each folder with :func:`biapy.wizard.data_check.check_folder` (images can be
+    read, all have the same channels and data range, masks have the right channels...) and each raw image against
+    its target (same number of files and matching shapes, upscaled by ``PROBLEM.SUPER_RESOLUTION.UPSCALING`` in
+    super-resolution). Finally, the channels found are compared with ``DATA.PATCH_SIZE`` and the classes with
+    ``DATA.N_CLASSES``.
+
+    To check data before having a configuration, see :func:`check_data_for_workflow`.
+
+    Parameters
+    ----------
+    config: str or dict or CfgNode
+        Path to a YAML config file, or a dict/CfgNode with the configuration.
+
+    percentage: float, optional
+        Percentage of each Zarr/H5 image to check, in random blocks. Other images are always read whole.
+        Default: 100.
+
+    Returns
+    -------
+    dict
+        * ``ok``: whether the data can be used with the configuration.
+        * ``errors``: list of str, what is wrong (empty if ``ok``).
+        * ``warnings``: list of str, what could not be checked.
+        * ``folders``: for each variable checked (e.g. ``DATA.TRAIN.PATH``), its ``folder``, number of files
+          (``n_files``), and the ``channels`` and ``classes`` found (None when they don't apply).
+        * ``upscaling``: super-resolution, the upscaling of the targets (one factor per axis), or None.
+
+    Raises
+    ------
+    ValueError, AssertionError, FileNotFoundError, KeyError
+        If the configuration itself is not valid (see :func:`validate_config`).
+    """
+    return _check_config_data(validate_config(config, check_data_paths=True), percentage)
+
+
+def _check_config_data(cfg: CN, percentage: float = 100, answers: Optional[dict] = None) -> dict:
+    """
+    :func:`check_data` of a configuration already validated. ``answers``, if given, gets what the wizard needs to plan
+    from the data (see :func:`_check_folders`): e.g. ``answers["sample_info"]``, the fingerprint of each folder.
+    """
+    warnings_found = []
+
+    # Phases whose data the job reads
+    phases = []
+    if cfg.TRAIN.ENABLE:
+        phases.append("TRAIN")
+        if not cfg.DATA.VAL.FROM_TRAIN:
+            phases.append("VAL")
+    if cfg.TEST.ENABLE:
+        if cfg.DATA.TEST.USE_VAL_AS_TEST:
+            warnings_found.append("DATA.TEST: DATA.TEST.USE_VAL_AS_TEST is set, the validation data is used as test")
+        else:
+            phases.append("TEST")
+
+    # Folders to check, as (key, folder, data_path)
+    to_check = []
+    for phase in phases:
+        data = cfg.DATA[phase]
+        # Raw images and targets may be within the same Zarr/H5 files (e.g. an OME-Zarr image and its labels)
+        zarr = data.INPUT_ZARR_MULTIPLE_DATA
+        to_check.append((f"DATA.{phase}.PATH", data.PATH, data.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH if zarr else ""))
+        if not _targets_required(cfg) or (phase == "TEST" and not cfg.DATA.TEST.LOAD_GT):
+            continue
+        if zarr and cfg.PROBLEM.INSTANCE_SEG.TYPE == "synapses":
+            warnings_found.append(f"DATA.{phase}.GT_PATH: the targets of synapses are not checked yet")
+            continue
+        if zarr:
+            to_check.append((f"DATA.{phase}.GT_PATH", data.PATH, data.INPUT_ZARR_MULTIPLE_DATA_GT_PATH))
+        else:
+            to_check.append((f"DATA.{phase}.GT_PATH", data.GT_PATH, ""))
+
+    sr_upscaling = tuple(cfg.PROBLEM.SUPER_RESOLUTION.UPSCALING) if cfg.PROBLEM.TYPE == "SUPER_RESOLUTION" else None
+    report, upscaling = _check_folders(
+        to_check, cfg.PROBLEM.TYPE, cfg.PROBLEM.NDIM, percentage, cfg.PROBLEM.TRACKING.ENABLE, sr_upscaling, answers
+    )
+    report["warnings"] = warnings_found + report["warnings"]
+    report["upscaling"] = upscaling
+
+    # What the data says against the configuration
+    for key, found in report["folders"].items():
+        if found["channels"] is not None and found["channels"] != cfg.DATA.PATCH_SIZE[-1]:
+            report["errors"].append(
+                f"{key}: the images have {found['channels']} channels, but the last value of DATA.PATCH_SIZE "
+                f"(the channels) is {cfg.DATA.PATCH_SIZE[-1]}"
+            )
+        if found["classes"] is not None and found["classes"] != cfg.DATA.N_CLASSES:
+            report["errors"].append(
+                f"{key}: the data has {found['classes']} classes, but DATA.N_CLASSES is {cfg.DATA.N_CLASSES}"
+            )
+
+    report["ok"] = not report["errors"]
+    return report
+
+
+def check_data_for_workflow(workflow: str, ndim: str, raw: str, gt: str = "", percentage: float = 100) -> dict:
+    """
+    Check that a data folder (and its targets) can be used by a workflow, before having a configuration.
+
+    The same as the wizard does once the workflow and the dimensions are answered: the folders are checked with
+    :func:`biapy.wizard.data_check.check_folder` and each raw image against its target. What is found
+    (``channels``, ``classes``, ``upscaling``) is what ``DATA.PATCH_SIZE`` (last value), ``DATA.N_CLASSES`` and
+    ``PROBLEM.SUPER_RESOLUTION.UPSCALING`` must be set to in the configuration.
+
+    Parameters
+    ----------
+    workflow: str
+        ``PROBLEM.TYPE``, e.g. "SEMANTIC_SEG". One of :data:`VALID_WORKFLOWS`.
+    ndim: str
+        "2D" or "3D".
+    raw: str
+        Folder with the raw images (for classification, one subfolder per class).
+    gt: str, optional
+        Folder with the targets (masks, CSV files, images...), if the workflow uses them.
+    percentage: float, optional
+        Percentage of each Zarr/H5 image to check. Default: 100.
+
+    Returns
+    -------
+    dict
+        Same keys as :func:`check_data`.
+
+    Raises
+    ------
+    ValueError
+        If ``workflow`` or ``ndim`` are not valid.
+    """
+    workflow, ndim = _check_workflow_and_ndim(workflow, ndim)
+
+    to_check = [("DATA.TRAIN.PATH", raw, "")]
+    if gt:
+        to_check.append(("DATA.TRAIN.GT_PATH", gt, ""))
+
+    report, upscaling = _check_folders(to_check, workflow, ndim, percentage)
+    report["upscaling"] = upscaling
+    report["ok"] = not report["errors"]
+    return report
+
+
+def create_config(
+    workflow: str,
+    ndim: str,
+    train_raw: str,
+    train_gt: str = "",
+    test_raw: str = "",
+    test_gt: str = "",
+    training_length: str = "full",
+    store_yaml: Optional[str] = None,
+) -> dict:
+    """
+    Create a configuration adapted to the data, as the wizard does, to train a model from scratch.
+
+    The data is checked first, as :func:`check_data_for_workflow` does. If it can be used, the configuration is built
+    by the wizard (:func:`biapy.wizard.config_builder.build_config`), which plans it from the data, as nnU-Net does:
+    channels, classes, patch size, network, batch size for the GPU available, training length...
+
+    Parameters
+    ----------
+    workflow : str
+        ``PROBLEM.TYPE``, e.g. "SEMANTIC_SEG". One of :data:`VALID_WORKFLOWS`.
+    ndim : str
+        "2D" or "3D".
+    train_raw : str
+        Folder with the training raw images (for classification, one subfolder per class).
+    train_gt : str, optional
+        Folder with the training targets, if the workflow uses them.
+    test_raw, test_gt : str, optional
+        Folders with the test raw images and their targets, to also test the model trained.
+    training_length : str, optional
+        "full" (as long as nnU-Net trains) or "quick" (to check that everything works).
+    store_yaml : str, optional
+        Path of a YAML file to write the configuration to, with the summary of what was decided on top.
+
+    Returns
+    -------
+    dict
+        * ``ok``, ``errors`` and ``warnings``, as :func:`check_data`. With errors in the data, no configuration.
+        * ``folders``: what was found in each folder, as :func:`check_data`.
+        * ``config``: the configuration (None if ``ok`` is False).
+        * ``summary``: list of str, what the wizard decided and why.
+
+    Raises
+    ------
+    ValueError
+        If ``workflow`` or ``ndim`` are not valid.
+    """
+    workflow, ndim = _check_workflow_and_ndim(workflow, ndim)
+
+    # The wizard's answers: what it asks, plus what the data checks gather
+    answers = {
+        "PROBLEM.TYPE": workflow,
+        "PROBLEM.NDIM": ndim,
+        "TRAIN.ENABLE": True,
+        "TEST.ENABLE": bool(test_raw),
+        "DATA.TEST.LOAD_GT": bool(test_raw and test_gt),
+        "MODEL.SOURCE": "biapy",  # a model trained from scratch
+        "MODEL.LOAD_CHECKPOINT": False,
+        "training_length": training_length,
+        "data_constraints": {},
+        "sample_info": {},
+    }
+    to_check = []
+    for phase, raw, gt in (("TRAIN", train_raw, train_gt), ("TEST", test_raw, test_gt)):
+        if raw:
+            to_check.append((f"DATA.{phase}.PATH", raw, ""))
+            if gt:
+                to_check.append((f"DATA.{phase}.GT_PATH", gt, ""))
+    report, _ = _check_folders(to_check, workflow, ndim, 100, answers=answers)
+    report.update({"config": None, "summary": []})
+
+    if not report["errors"]:  # no configuration for data BiaPy can't use
+        try:
+            cfg, plan = build_wizard_config(answers)
+        except WizardError as e:
+            report["errors"].append(str(e))
+        else:
+            report["config"], report["summary"] = cfg, plan.get("lines", [])
+            if not plan.get("applied"):
+                report["warnings"].append(f"The configuration is not adapted to the data: {plan.get('reason')}")
+            if store_yaml:
+                write_config(cfg, plan, store_yaml)
+    report["ok"] = not report["errors"]
+    return report
+
+
+def inspect_image(path: str) -> dict:
+    """
+    Describe an image as BiaPy reads it, to know whether it is 2D or 3D before writing a configuration.
+
+    Images with 3 dimensions can be read both ways (e.g. a ZYX stack read as 2D gives one channel per slice), so the
+    suggested ``PROBLEM.NDIM`` is taken from the axes stored in the file, when it has them (e.g. TIFF).
+
+    Parameters
+    ----------
+    path : str
+        Path to the image (TIFF, PNG...).
+
+    Returns
+    -------
+    dict
+        * ``stored``: ``shape``, ``axes`` (None if not in the file) and ``dtype`` as stored in the file.
+        * ``2D`` and ``3D``: the ``shape`` BiaPy reads, ``(y, x, c)`` and ``(z, y, x, c)``, or ``error``.
+        * ``axes_known``: whether the stored axes are real (tifffile names unknown axes Q or I).
+        * ``suggested_ndim``: "3D" if the stored axes have Z, "2D" if they don't. Without real stored axes, the
+          only reading that is possible, or None if both are.
+    """
+    img, axes = imread(path)
+    report = {"stored": {"shape": tuple(img.shape), "axes": axes, "dtype": str(img.dtype)}}
+    for ndim in ("2D", "3D"):
+        try:
+            report[ndim] = {"shape": tuple(to_biapy_shape(img, ndim == "3D", path, axes_order=axes).shape)}
+        except ValueError as e:
+            report[ndim] = {"error": str(e)}
+    # Images with 3 dimensions can be read both ways: the axes stored in the file tell which one is right.
+    # tifffile names unknown axes Q (unknown) or I (sequence of images): those don't say it
+    report["axes_known"] = bool(axes) and not set(axes) & set("QI")
+    if report["axes_known"]:
+        report["suggested_ndim"] = "3D" if "Z" in axes else "2D"
+    else:  # without real axes, only when one of the readings is not possible
+        possible = [ndim for ndim in ("2D", "3D") if "shape" in report[ndim]]
+        report["suggested_ndim"] = possible[0] if len(possible) == 1 else None
+    return report
+
+
+def get_config_template(workflow: str, ndim: str, store_yaml: Optional[str] = None) -> dict:
+    """
+    Get the basic configuration template of a workflow, the one in ``biapy/config/templates``.
+
+    Its data paths are placeholders (``/path/to/data``) to replace before running it. To create a configuration
+    adapted to some data instead, as the wizard does, see :func:`create_config`.
+
+    Parameters
+    ----------
+    workflow : str
+        ``PROBLEM.TYPE``, e.g. "SEMANTIC_SEG". One of :data:`VALID_WORKFLOWS`.
+    ndim : str
+        "2D" or "3D".
+    store_yaml : str, optional
+        Path of a YAML file to write the template to, as it is (with its comments).
+
+    Returns
+    -------
+    dict
+        The configuration of the template. Each call returns a new one.
+
+    Raises
+    ------
+    ValueError
+        If ``workflow`` or ``ndim`` are not valid.
+    """
+    workflow, ndim = _check_workflow_and_ndim(workflow, ndim)
+
+    name = TEMPLATE_NAMES[workflow]
+    text = (files("biapy.config") / "templates" / name / f"{ndim.lower()}_{name}.yaml").read_text(encoding="utf-8")
+    if store_yaml:
+        os.makedirs(os.path.dirname(os.path.abspath(store_yaml)), exist_ok=True)
+        with open(store_yaml, "w", encoding="utf-8") as f:
+            f.write(text)  # as it is, with the template's comments
+    return yaml.safe_load(text)
+
+
+def search_bmz_models(
+    workflow: str = "all",
+    ndim: str = "all",
+    nclasses="all",
+    nchannels="all",
+    query: Optional[str] = None,
+) -> List[dict]:
+    """
+    Search the BioImage Model Zoo for pretrained models BiaPy can use, filtered by what the data needs.
+
+    It uses :func:`biapy.models.bmz_search.list_compatible_bmz_models` (shared with BiaPy's notebooks and
+    BiaPy-Fiji), which checks each model's compatibility with BiaPy. It needs internet and may take a minute.
+
+    Parameters
+    ----------
+    workflow : str, optional
+        ``PROBLEM.TYPE``, e.g. "INSTANCE_SEG", or "all".
+    ndim : str, optional
+        "2D", "3D" or "all".
+    nclasses : int or str, optional
+        Classes of the data (``DATA.N_CLASSES``), or "all".
+    nchannels : int or str, optional
+        Channels of the images (e.g. 1 for grayscale, 3 for RGB), or "all".
+    query : str, optional
+        Words that must all appear in the model's name, description or tags, e.g. "nuclei".
+
+    Returns
+    -------
+    list of dict
+        The compatible models (see :func:`biapy.models.bmz_search.bmz_model_info`): ``id`` (what
+        ``MODEL.BMZ.SOURCE_MODEL_ID`` takes), ``name``, ``description``, ``tags``, ``url``, ``workflow_type``,
+        ``ndim`` and ``opts`` (the configuration the model imposes, e.g. ``DATA.PATCH_SIZE``), among others.
+
+    Raises
+    ------
+    ValueError
+        If ``workflow`` or ``ndim`` are not valid.
+    """
+    workflow, ndim = _check_workflow_and_ndim(workflow, ndim, allow_all=True)
+
+    models = list_compatible_bmz_models(
+        workflow="all" if workflow == "ALL" else workflow,
+        ndim="all" if ndim == "ALL" else ndim,
+        nclasses=nclasses,
+        nchannels=nchannels,
+    )
+    if query:
+        # Every word of the query in the model's name, description or tags (e.g. "nuclei fluorescence")
+        words = query.lower().split()
+        models = [
+            m for m in models
+            if all(w in " ".join([m["name"], m["description"]] + m["tags"]).lower() for w in words)
+        ]
+    return models
+
+
+# Date and time in the names of the files BiaPy writes for each run, e.g. "..._2026_09_25_10_21_35.txt"
+_TIMESTAMP = r"\d{4}_\d{2}_\d{2}_\d{2}_\d{2}_\d{2}"
+
+
+def _latest(paths: List[str]) -> Optional[str]:
+    """The file written last of ``paths``, by the date and time in its name, or None if there are none."""
+    return max(paths, key=lambda p: re.findall(_TIMESTAMP, os.path.basename(p))[-1], default=None)
+
+
+def _files_in(folder: str, pattern: str) -> List[str]:
+    """The files in ``folder`` whose name fully matches the regular expression ``pattern``, sorted."""
+    if not os.path.isdir(folder):
+        return []
+    return sorted(os.path.join(folder, f) for f in os.listdir(folder) if re.fullmatch(pattern, f))
+
+
+def _tail(path: str, size: int = 65536) -> str:
+    """The last ``size`` bytes of a text file (logs can be large: progress bars are written to them)."""
+    with open(path, "rb") as f:
+        f.seek(max(0, os.path.getsize(path) - size))
+        return f.read().decode("utf-8", errors="replace")
+
+
+def _no_nan(values: dict) -> dict:
+    """``values`` with NaN as None: JSON has no NaN (e.g. the loss of a training that diverged)."""
+    return {k: None if isinstance(v, float) and np.isnan(v) else v for k, v in values.items()}
+
+
+def _test_results(log: str) -> Dict[str, Optional[float]]:
+    """
+    The test metrics BiaPy printed at the end of the test, in the "RESULTS" part of ``log`` (it doesn't save them to a
+    file), named as BiaPy prints them, e.g. ``{"PSNR (merge patches)": 18.19, "accuracy": 0.9}``.
+
+    The lines are ``Test <metric> (<how it was computed>): <value>``, or ``Test <metric>: <value>`` in classification.
+    The matching metrics of instance segmentation are printed by IoU threshold and way of computing them (``IoU
+    TH=0.5``, ``Merge patches:``, ``DatasetMatching(f1=..., ...)``), and are named as ``f1 (IoU 0.5, merge patches)``.
+    """
+    with open(log, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    results = {}
+    threshold = way = None
+    if "#  RESULTS  #" in text:
+        for line in text.split("#  RESULTS  #")[-1].splitlines():
+            line = line.rstrip()
+            found = re.search(r"(?:^|\] )Test (.+): (\S+)$", line)
+            if found:
+                try:
+                    results[found.group(1)] = float(found.group(2))
+                except ValueError:  # not a number
+                    pass
+            elif re.search(r"IoU (?:\(post-processing\) )?TH=(\S+)$", line):
+                threshold = re.search(r"TH=(\S+)$", line).group(1)
+            elif re.search(r"\] {2,}([A-Za-z0-9 ()-]+):$", line):  # e.g. "      Merge patches:"
+                way = re.search(r"\] {2,}([A-Za-z0-9 ()-]+):$", line).group(1).lower()
+            elif "DatasetMatching(" in line and threshold and way:
+                values = re.findall(r"(\w+)=(?:np\.\w+\()?([-+\d.eE]+|nan|inf)\)?", line)
+                for key, value in values:
+                    if key != "thresh":
+                        results[f"{key} (IoU {threshold}, {way})"] = float(value)
+    return _no_nan(results)
+
+
+def _per_image_metrics(path: str) -> Dict[str, dict]:
+    """
+    The metrics of each test image in ``path`` (``test_results_metrics.csv``, one row by image), summarized: for each
+    metric, its ``mean``, ``min`` and ``max``, and the images with the lowest and highest values (``min_file`` and
+    ``max_file``). Which one is the worst depends on the metric: the lowest for IoU or F1, the highest for MAE or FP.
+    """
+    with open(path, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        return {}
+    name = next(iter(rows[0]))  # the first column is the image
+    summary = {}
+    for metric in list(rows[0])[1:]:
+        values = []
+        for row in rows:
+            try:
+                value = float(row[metric])
+            except (TypeError, ValueError):  # empty (e.g. an image without points) or not a number
+                continue
+            if not np.isnan(value):
+                values.append((value, row[name]))
+        if values:
+            low, high = min(values), max(values)
+            summary[metric] = {
+                "mean": float(np.mean([v for v, _ in values])),
+                "min": low[0],
+                "min_file": low[1],
+                "max": high[0],
+                "max_file": high[1],
+            }
+    return summary
+
+
+def _first_folder(folders: List[str]) -> Optional[str]:
+    """The first of ``folders`` that exists and is not empty."""
+    return next((f for f in folders if os.path.isdir(f) and os.listdir(f)), None)
+
+
+def _without_nan(value):
+    """``value`` (a dict, list or number, nested) with NaN as None: JSON has no NaN."""
+    if isinstance(value, dict):
+        return {k: _without_nan(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_without_nan(v) for v in value]
+    return None if isinstance(value, float) and np.isnan(value) else value
+
+
+def _fingerprint(folder: str, kind: str, ndim: str) -> Optional[dict]:
+    """
+    The fingerprint of the images BiaPy predicted in ``folder``, as :func:`check_data` computes it for the data (the
+    wizard's, on up to 64 images): of masks (``kind`` "semantic" or "instance") or of images ("images"). Only the
+    predictions are read (TIFF, or Zarr/H5 for large images): the folder can have other files, e.g. the measures of
+    each object (``*_full_stats.csv``, with ``TEST.POST_PROCESSING.MEASURE_PROPERTIES``). None if it has none.
+    """
+    from biapy.wizard import fingerprint as fpr
+    from biapy.wizard.data_check import image_parts
+
+    is_3d = ndim == "3D"
+    names = sorted(f for f in os.listdir(folder) if f.lower().endswith((".tif", ".tiff", ".zarr", ".h5", ".hdf5")))
+    if not names:
+        return None
+    kinds = {
+        "semantic": fpr.SemanticMasksFingerprint,
+        "instance": fpr.InstanceMasksFingerprint,
+        "images": fpr.ImagesFingerprint,
+    }
+    accumulator = kinds[kind](len(names), is_3d)
+    shapes = []
+    for i, name in enumerate(names):
+        parts, shape, meta = image_parts(os.path.join(folder, name), is_3d)
+        shapes.append(shape[:-1])
+        for image in parts:
+            accumulator.add(i, image, meta) if kind == "images" else accumulator.add(i, image)
+    fingerprint = accumulator.result()
+    fingerprint.update(fpr.shape_stats(shapes))  # the size of the images
+    return fingerprint
+
+
+def _prediction_statistics(
+    workflow: str, ndim: str, paths: CN, n_classes: Optional[int]
+) -> Tuple[Optional[dict], List[str]]:
+    """
+    Statistics of the predictions of a job and warnings about what is plainly wrong in them (e.g. images predicted as
+    only background), or None if the job wrote no predictions.
+
+    The predicted masks and images are analyzed as :func:`check_data` analyzes the data (see :func:`_fingerprint`), so
+    their statistics have the same keys as those of the test data and can be compared: the predictions of semantic
+    and instance segmentation as masks, the points of detection as points, and the images of the other workflows as
+    raw images. In classification, the images by predicted class and by true class.
+    """
+    from biapy.wizard import fingerprint as fpr
+
+    r = paths.PATHS.RESULT_DIR
+    warnings_found = []
+
+    if workflow == "CLASSIFICATION":
+        classes_file = os.path.join(r.PATH, "predictions.csv")
+        if not os.path.isfile(classes_file):
+            return None, []
+        with open(classes_file, newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+
+        def count(classes):
+            return {c: classes.count(c) for c in sorted(set(classes), key=lambda c: (len(c), c))}
+
+        predicted = count([row["class"] for row in rows])
+        # With targets, the test images are in a folder by class ('<test path>/<class>/<image>')
+        folders = [os.path.basename(os.path.dirname(row["filename"])) for row in rows]
+        true = count(folders) if folders and all(f.isdigit() for f in folders) else None
+        never = [str(c) for c in range(n_classes or 0) if str(c) not in predicted]
+        if never:
+            warnings_found.append(f"No test image was predicted as class {', '.join(never)}")
+        statistics = {"images": len(rows), "classes": predicted, "true_classes": true, "never_predicted": never}
+        return {"source": classes_file, **statistics}, warnings_found
+
+    if workflow == "DETECTION":
+        from biapy.data.data_manipulation import read_points_csv
+
+        folder = _first_folder([r.DET_LOCAL_MAX_COORDS_CHECK_POST_PROCESSING, r.DET_LOCAL_MAX_COORDS_CHECK])
+        if folder is None:
+            return None, []
+        # The folder also has the images of the points: only their CSV files are read
+        files = sorted(f for f in os.listdir(folder) if f.endswith("_points.csv"))
+        points = fpr.PointsFingerprint(len(files))
+        axes = ["axis-0", "axis-1", "axis-2"] if ndim == "3D" else ["axis-0", "axis-1"]
+        for f in files:
+            points.add(read_points_csv(os.path.join(folder, f), is_3d=ndim == "3D")[axes].to_numpy(dtype=float))
+        if not files:
+            return None, []
+        fingerprint = points.result()
+        fingerprint.pop("nn_vectors", None)  # the distance from each point to the nearest one: too long
+        without = points.counts.count(0)
+        if without:
+            warnings_found.append(f"{without} of the {len(files)} test images have no point detected")
+    else:
+        if workflow == "SEMANTIC_SEG":
+            kind, folders = "semantic", [r.PER_IMAGE_BIN, r.FULL_IMAGE_BIN, r.AS_3D_STACK_BIN]
+        elif workflow == "INSTANCE_SEG":
+            # The instances before post-processing: 'per_image_post_processing' can also hold the post-processed
+            # probabilities instead (TEST.POST_PROCESSING.MEDIAN_FILTER), which are not instances
+            kind, folders = "instance", [r.PER_IMAGE_INSTANCES, r.FULL_IMAGE_INSTANCES]
+        else:  # denoising, super-resolution, self-supervised, image to image: the predicted images
+            kind, folders = "images", [r.PER_IMAGE, r.FULL_IMAGE, r.AS_3D_STACK]
+        folder = _first_folder(folders)
+        if folder is None:
+            return None, []
+        if folder in (r.AS_3D_STACK, r.AS_3D_STACK_BIN):  # 2D images analyzed as a 3D stack: one 3D image
+            ndim = "3D"
+        try:
+            fingerprint = _fingerprint(folder, kind, ndim)
+        except Exception as e:  # e.g. an image being written: the rest of the results can be given anyway
+            return None, [f"The predictions in {folder} could not be analyzed ({type(e).__name__}: {e})"]
+        if fingerprint is None:
+            return None, []
+        fingerprint = _without_nan(fingerprint)
+        if "error" in fingerprint:  # e.g. masks with more than 1000 labels
+            return None, [f"The predictions in {folder} could not be analyzed in detail ({fingerprint['error']})"]
+        if (fingerprint.get("foreground_fraction") or {}).get("min") == 0:
+            nothing = "are predicted as only background" if workflow == "SEMANTIC_SEG" else "have no object"
+            warnings_found.append(f"Some of the {fingerprint['n_analyzed']} test images analyzed {nothing}")
+        for channel in fingerprint.get("intensity", []):
+            if channel["mean"] is None:
+                warnings_found.append("The predicted images have NaN values")
+            elif channel["std"] == 0:
+                warnings_found.append("The predicted images have the same value everywhere")
+    return {"source": folder, **fingerprint}, warnings_found
+
+
+def inspect_results(job_dir: str, run_id: Optional[int] = None, statistics: bool = True) -> dict:
+    """
+    Describe what a BiaPy job left in its folder: whether it finished, its training, test metrics, checkpoints and
+    predictions.
+
+    A job's folder is ``<result_dir>/<name>`` (the ``--result_dir`` and ``--name`` it was run with). It can hold
+    several runs (``--run_id``); when it was run more than once with the same run id (e.g. to train, then to test),
+    the latest log and configuration of that run are used.
+
+    Parameters
+    ----------
+    job_dir : str
+        Folder of the job, ``<result_dir>/<name>``.
+    run_id : int, optional
+        Run to describe. By default, the one run last.
+    statistics : bool, optional
+        Whether to compute the ``statistics`` of the predictions, which reads them all (it can take a while with
+        large images). Without them, ``statistics`` is None.
+
+    Returns
+    -------
+    dict
+        * ``job``: identifier of the run, ``<name>_<run_id>``, and ``run_id``.
+        * ``finished``: whether its last execution ended (``biapy --config ...`` writes ``FINISHED JOB`` at the end
+          of the log). False if it stopped with an error, and also while it is still running. Jobs run with the Python
+          API (``train()``, ``test()``) don't write it, so they are not finished.
+        * ``log``: the log of its last execution.
+        * ``config``: ``path``, ``workflow`` and ``ndim`` of the configuration of its last execution, or None.
+        * ``training``: ``log``, the ``epochs`` reached of the ``planned_epochs`` (``TRAIN.EPOCHS``), whether it
+          ``stopped_early`` by early stopping (None while it may still be training), the values of the ``last``
+          epoch and of the ``best`` one, as in BiaPy's training log (``train_*``, ``test_*`` for the validation, and
+          ``epoch``, counted from 0), and the ``history`` of the losses: ``epoch``, ``train_loss`` and ``test_loss``
+          (None without validation), one value by epoch. The best is the one with the lowest validation loss, saved
+          in the best checkpoint, or None without validation. None if it didn't train.
+        * ``test``: the test ``metrics`` BiaPy printed at the end of its last execution, named as it prints them
+          (e.g. ``{"PSNR (merge patches)": 18.19}``; see :func:`_test_results`), the ``metrics_file`` with the
+          metrics of each image, and those metrics summarized in ``per_image`` (see :func:`_per_image_metrics`), or
+          None if it didn't test with targets.
+        * ``checkpoints``: ``best`` (or None) and ``all`` the checkpoints of the run.
+        * ``predictions``: for each output folder that exists (e.g. ``per_image``), its ``path`` and ``n_files``;
+          in classification, ``predictions.csv`` with the number of images in ``n_files``.
+        * ``statistics``: statistics of the predictions (see :func:`_prediction_statistics`), with the same keys
+          :func:`check_data` gives for the data, or None if it wrote none: e.g. the fraction of each class, the
+          objects or points by image, the shapes of the images and their intensity. Its ``source`` is the folder (or
+          file) they are computed from.
+        * ``charts``: the plots of the loss and metrics during training.
+        * ``warnings``: what is plainly wrong in the results, e.g. a NaN loss, or images predicted as only
+          background or without objects.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``job_dir`` is not a folder or holds no run (or not ``run_id``).
+    """
+    job_dir = os.path.abspath(job_dir)
+    if not os.path.isdir(job_dir):
+        raise FileNotFoundError(f"Job folder not found: {job_dir}")
+    name = os.path.basename(job_dir)
+    logs_dir = os.path.join(job_dir, "logs")
+
+    # Each execution writes the log '<name>_<run_id>_log_<run_id>_<date>.txt'
+    logs = _files_in(logs_dir, rf"{re.escape(name)}_(\d+)_log_\d+_{_TIMESTAMP}\.txt")
+    if run_id is None:
+        if not logs:
+            raise FileNotFoundError(f"No BiaPy run found in {job_dir} (no logs in {logs_dir})")
+        run_id = int(re.fullmatch(rf"{re.escape(name)}_(\d+)_.*", os.path.basename(_latest(logs))).group(1))
+    job = f"{name}_{run_id}"
+    log = _latest([p for p in logs if os.path.basename(p).startswith(f"{job}_log_")])
+    if log is None:
+        raise FileNotFoundError(f"Run {run_id} not found in {job_dir} (no {job}_log_* in {logs_dir})")
+
+    # The folders of the job, as BiaPy builds them
+    paths = Config(job_dir, job).get_cfg_defaults()
+
+    # The error of a run that stopped is not in its log: Python prints it after BiaPy gives the console back
+    finished = f"FINISHED JOB {job}" in _tail(log)
+
+    # Each execution also saves its configuration, '<config name>_<run_id>_<date>.yaml', with the date of its log
+    config_files = _files_in(os.path.join(job_dir, "config_files"), rf".+_{run_id}_{_TIMESTAMP}\.ya?ml")
+
+    def read_config(path):
+        with open(path, encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
+
+    config = None
+    config_file = _latest(config_files)
+    if config_file:
+        problem = read_config(config_file).get("PROBLEM", {})
+        config = {"path": config_file, "workflow": problem.get("TYPE"), "ndim": problem.get("NDIM")}
+
+    training = None
+    training_log = _latest(_files_in(paths.LOG.LOG_DIR, rf"{re.escape(job)}_log_{_TIMESTAMP}_training_log\.json"))
+    if training_log:
+        with open(training_log, encoding="utf-8") as f:
+            epochs = [_no_nan(json.loads(line)) for line in f if line.strip()]
+        # The configuration and the log of the execution that trained have the date of its training log
+        date = re.findall(_TIMESTAMP, os.path.basename(training_log))[-1]
+        train_config = next((read_config(p) for p in config_files if date in os.path.basename(p)), {})
+        text_log = next((p for p in logs if date in os.path.basename(p) and f"{job}_log_" in p), None)
+        # The training ended if the job finished, or if it was done by an earlier execution than the last one.
+        # Then, BiaPy printed 'Early stopping' if it stopped before TRAIN.EPOCHS
+        stopped_early = None
+        if text_log and (finished or text_log != log):
+            with open(text_log, encoding="utf-8", errors="replace") as f:
+                stopped_early = any(line.rstrip().endswith("Early stopping") for line in f)
+        validated = [e for e in epochs if e.get("test_loss") is not None]
+        training = {
+            "log": training_log,
+            # Resumed from a checkpoint, the training log starts at the epoch of the checkpoint
+            "epochs": epochs[-1]["epoch"] + 1 if epochs else 0,
+            "planned_epochs": train_config.get("TRAIN", {}).get("EPOCHS", paths.TRAIN.EPOCHS),
+            "stopped_early": stopped_early,
+            "last": epochs[-1] if epochs else None,
+            # BiaPy saves the best checkpoint when the validation loss is lower than in all the epochs before
+            # (never when it is NaN)
+            "best": min(validated, key=lambda e: e["test_loss"], default=None),
+            # The losses of every epoch, to see how the training went (still going down, stuck, unstable...)
+            "history": {
+                "epoch": [e["epoch"] for e in epochs],
+                "train_loss": [e.get("train_loss") for e in epochs],
+                "test_loss": [e.get("test_loss") for e in epochs],
+            },
+        }
+
+    test = None
+    metrics = _test_results(log)
+    metrics_file = os.path.join(paths.PATHS.RESULT_DIR.PATH, "test_results_metrics.csv")
+    if metrics:
+        has_file = os.path.isfile(metrics_file)
+        test = {
+            "metrics": metrics,
+            "metrics_file": metrics_file if has_file else None,
+            "per_image": _per_image_metrics(metrics_file) if has_file else None,
+        }
+
+    checkpoints = _files_in(paths.PATHS.CHECKPOINT, rf"{re.escape(job)}-checkpoint-.+")
+    best = [p for p in checkpoints if re.search(r"-checkpoint-best\.\w+$", p)]
+
+    predictions = {}
+    for key, folder in paths.PATHS.RESULT_DIR.items():
+        if key != "PATH" and os.path.isdir(folder):
+            predictions[os.path.basename(folder)] = {"path": folder, "n_files": len(os.listdir(folder))}
+    # Classification writes its predictions to a file instead, one row per image
+    classes_file = os.path.join(paths.PATHS.RESULT_DIR.PATH, "predictions.csv")
+    if os.path.isfile(classes_file):
+        with open(classes_file, newline="", encoding="utf-8") as f:
+            predictions["predictions.csv"] = {"path": classes_file, "n_files": len(list(csv.DictReader(f)))}
+
+    warnings_found = []
+    if training:
+        for key in ("train_loss", "test_loss"):
+            nan = next((e["epoch"] for e in epochs if key in e and e[key] is None), None)
+            if nan is not None:
+                which = "training" if key == "train_loss" else "validation"
+                warnings_found.append(f"The {which} loss is NaN from epoch {nan + 1}")
+    prediction_statistics = None
+    if statistics and config and config["workflow"]:
+        n_classes = read_config(config_file).get("DATA", {}).get("N_CLASSES")
+        ndim = config["ndim"] or "2D"
+        prediction_statistics, found = _prediction_statistics(config["workflow"], ndim, paths, n_classes)
+        warnings_found += found
+
+    return {
+        "job": job,
+        "run_id": run_id,
+        "finished": finished,
+        "log": log,
+        "config": config,
+        "training": training,
+        "test": test,
+        "checkpoints": {"best": best[0] if best else None, "all": checkpoints},
+        "predictions": predictions,
+        "statistics": prediction_statistics,
+        "charts": _files_in(paths.PATHS.CHARTS, r".+\.png"),
+        "warnings": warnings_found,
+    }
+
+
+def plan_job(
+    config: Union[str, dict, CN],
+    result_dir: Optional[str] = None,
+    name: str = "unknown_job",
+    run_id: int = 1,
+    percentage: float = 100,
+) -> dict:
+    """
+    Describe what running a configuration would do, without running anything: no data is loaded for training, no
+    model is built and nothing is written.
+
+    It is what ``biapy --config <config> --result_dir <result_dir> --name <name> --run_id <run_id>`` would do: the
+    configuration is validated (:func:`validate_config`), its data checked (:func:`check_data`), and this computer's
+    GPUs and RAM and the resources the job would need (as :func:`create_config` estimates them) are given. With
+    ``result_dir``, also the folders the job would write and whether that run already exists.
+
+    Parameters
+    ----------
+    config : str or dict or CfgNode
+        Path to a YAML config file, or a dict/CfgNode with the configuration.
+    result_dir : str, optional
+        Folder where the job would write (``--result_dir``). Without it, the folders are not given.
+    name : str, optional
+        Name of the job (``--name``).
+    run_id : int, optional
+        Run of the job (``--run_id``).
+    percentage : float, optional
+        Percentage of each Zarr/H5 image to check (see :func:`check_data`).
+
+    Returns
+    -------
+    dict
+        * ``ok``, ``errors`` and ``warnings``: whether the data can be used with the configuration, as
+          :func:`check_data` says, and the warnings (e.g. that the run already exists and would be written over).
+        * ``workflow``, ``ndim`` and ``phases``: ``train`` and ``test``, whether the job would do them.
+        * ``job``: ``job_dir`` (``<result_dir>/<name>``), ``job`` (``<name>_<run_id>``), ``run_id``, whether it
+          ``exists`` already (its outputs would be written over), and the ``outputs`` folders it would write; None
+          without ``result_dir``.
+        * ``data``: for each data folder, what :func:`check_data` found (``folder``, ``n_files``, ``channels``,
+          ``classes``) and the ``min_shape`` and ``max_shape`` of its images; ``upscaling`` in super-resolution.
+        * ``model``: ``architecture``, ``source`` (biapy, bmz, torchvision) and the ``checkpoint`` it would load.
+        * ``training``: ``epochs``, ``batch_size``, ``optimizer``, ``lr``, ``patience`` and ``patch_size``, or None
+          if it doesn't train.
+        * ``hardware``: the NVIDIA ``gpus`` found (``index``, ``name``, ``memory_mb``) and the ``ram_bytes`` of this
+          computer, measured now.
+        * ``estimates``: estimates, not guarantees, of the RAM to train (``ram_train``) and test (``ram_test``) and
+          of the disk the job would write (``disk_total``, by item in ``disk``), in bytes; None if not estimated. The
+          GPU memory is not estimated.
+
+    Raises
+    ------
+    ValueError, AssertionError, FileNotFoundError, KeyError
+        If the configuration itself is not valid (see :func:`validate_config`).
+    """
+    from biapy.wizard.inference import host_ram_bytes, plan_inference
+    from biapy.wizard.planning import query_gpus
+    from biapy.wizard.resources import estimate_resources
+
+    cfg = validate_config(config, check_data_paths=False)
+    answers = {"sample_info": {}}
+    report = _check_config_data(cfg, percentage, answers)
+    warnings_found = list(report["warnings"])
+
+    job_info = None
+    if result_dir:
+        job_dir = os.path.abspath(os.path.join(result_dir, name))
+        job = f"{name}_{run_id}"
+        paths = Config(job_dir, job).get_cfg_defaults()
+        exists = os.path.isdir(paths.PATHS.RESULT_DIR.PATH) or bool(
+            _files_in(paths.LOG.LOG_DIR, rf"{re.escape(job)}_log_.+")
+        )
+        if exists:
+            warnings_found.append(f"The run {job} already exists in {job_dir}: running it would write over its outputs")
+        job_info = {
+            "job_dir": job_dir,
+            "job": job,
+            "run_id": run_id,
+            "exists": exists,
+            "outputs": {
+                "logs": paths.LOG.LOG_DIR,
+                "checkpoints": paths.PATHS.CHECKPOINT,
+                "results": paths.PATHS.RESULT_DIR.PATH,
+            },
+        }
+
+    data = {}
+    for key, found in report["folders"].items():
+        fp = (answers["sample_info"].get(key) or {}).get("fingerprint") or {}
+        data[key] = {**found, "min_shape": fp.get("min_shape"), "max_shape": fp.get("max_shape")}
+
+    training = None
+    if cfg.TRAIN.ENABLE:
+        training = {
+            "epochs": cfg.TRAIN.EPOCHS,
+            "batch_size": cfg.TRAIN.BATCH_SIZE,
+            "optimizer": cfg.TRAIN.OPTIMIZER,
+            "lr": cfg.TRAIN.LR,
+            "patience": cfg.TRAIN.PATIENCE,
+            "patch_size": tuple(cfg.DATA.PATCH_SIZE),
+        }
+
+    ram = host_ram_bytes()
+    estimates = None
+    try:  # only informative, as in create_config
+        # The wizard's estimators read (and plan_inference changes) a plain configuration dictionary
+        cfg_dict = yaml.safe_load(cfg.dump())
+        resources = estimate_resources(
+            cfg_dict, answers["sample_info"], {}, plan_inference(cfg_dict, answers["sample_info"], [], ram), ram
+        )
+        estimates = {k: resources[k] for k in ("ram_train", "ram_test", "disk_total", "disk")}
+    except Exception as e:
+        warnings_found.append(f"The resources the job needs could not be estimated ({e})")
+
+    return {
+        "ok": report["ok"],
+        "errors": report["errors"],
+        "warnings": warnings_found,
+        "workflow": cfg.PROBLEM.TYPE,
+        "ndim": cfg.PROBLEM.NDIM,
+        "phases": {"train": bool(cfg.TRAIN.ENABLE), "test": bool(cfg.TEST.ENABLE)},
+        "job": job_info,
+        "data": data,
+        "upscaling": report["upscaling"],
+        "model": {
+            "architecture": cfg.MODEL.ARCHITECTURE,
+            "source": cfg.MODEL.SOURCE,
+            "checkpoint": (cfg.PATHS.CHECKPOINT_FILE or "the job's own") if cfg.MODEL.LOAD_CHECKPOINT else None,
+        },
+        "training": training,
+        "hardware": {"gpus": query_gpus(), "ram_bytes": ram},
+        "estimates": estimates,
+    }
+
+
+# How run_job starts BiaPy: with the Python running this, as the 'biapy' command does (tests change it)
+_BIAPY_COMMAND = [sys.executable, "-u", "-c", "from biapy import main; main()"]
+
+
+def _job_files(job_dir: str, job: str) -> Tuple[str, str]:
+    """The state of a run launched with :func:`run_job`, and the file with all it printed (errors too)."""
+    return os.path.join(job_dir, "jobs", f"{job}.json"), os.path.join(job_dir, "jobs", f"{job}.out")
+
+
+def _read_state(path: str) -> Optional[dict]:
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _write_state(path: str, state: dict):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+
+
+def _job_process(state: dict):
+    """The process of a run launched with :func:`run_job` (a ``psutil.Process``), or None if it is not running."""
+    import psutil
+
+    if state["create_time"] is None:  # it ended right after it started
+        return None
+    try:
+        process = psutil.Process(state["pid"])
+        # When a process ends, the system can give its PID to another one: it must have started when the run did
+        if abs(process.create_time() - state["create_time"]) < 1 and process.status() != psutil.STATUS_ZOMBIE:
+            return process
+    except psutil.Error:
+        pass
+    return None
+
+
+def _launched_run(job_dir: str) -> Optional[int]:
+    """The run id of the run of ``job_dir`` launched last with :func:`run_job`, or None."""
+    name = os.path.basename(job_dir)
+    states = _files_in(os.path.join(job_dir, "jobs"), rf"{re.escape(name)}_\d+\.json")
+    if not states:
+        return None
+    latest = os.path.basename(max(states, key=os.path.getmtime))
+    return int(re.fullmatch(rf"{re.escape(name)}_(\d+)\.json", latest).group(1))
+
+
+def run_job(
+    config: Union[str, dict, CN],
+    result_dir: str,
+    name: str = "unknown_job",
+    run_id: int = 1,
+    gpu: GpuArg = None,
+    overwrite: bool = False,
+) -> dict:
+    """
+    Run a BiaPy job in the background and return at once, as ``biapy --config <config> --result_dir <result_dir>
+    --name <name> --run_id <run_id> --gpu <gpu>`` would run it. Follow it with :func:`job_status` and stop it with
+    :func:`stop_job`, from this or any other process.
+
+    It is first checked as :func:`plan_job` does, and not run if its configuration or data can't be used, if the run
+    is already running, or if it already exists (unless ``overwrite``). The job keeps running if the terminal or the
+    program that launched it is closed. What it prints, errors included, goes to ``<job_dir>/jobs/<job>.out``.
+
+    Parameters
+    ----------
+    config : str or dict or CfgNode
+        Path to a YAML config file, or a dict/CfgNode with the configuration (saved then to
+        ``<job_dir>/jobs/<job>.yaml``).
+    result_dir : str
+        Folder where the job writes (``--result_dir``).
+    name : str, optional
+        Name of the job (``--name``).
+    run_id : int, optional
+        Run of the job (``--run_id``).
+    gpu : str or int or list, optional
+        GPU(s) to use (``--gpu``), e.g. ``0``, ``"0,1"`` (one process per GPU) or ``"mps"``. By default, the CPU.
+    overwrite : bool, optional
+        Run it even if the run already exists, writing over its outputs.
+
+    Returns
+    -------
+    dict
+        * ``ok``, ``errors`` and ``warnings``: whether it was run and, if not, why (with the errors of
+          :func:`plan_job`), and the warnings of :func:`plan_job`.
+        * ``job_dir`` (``<result_dir>/<name>``), ``job`` (``<name>_<run_id>``) and ``run_id``.
+        * ``pid``: the process of the job, ``command``: how it was run, and ``output``: the file with all it prints.
+          None if it was not run.
+
+    Raises
+    ------
+    ValueError, AssertionError, FileNotFoundError, KeyError
+        If the configuration itself is not valid (see :func:`validate_config`).
+    """
+    import psutil
+
+    plan = plan_job(config, result_dir, name, run_id)
+    job_dir, job = plan["job"]["job_dir"], plan["job"]["job"]
+    state_file, output = _job_files(job_dir, job)
+    result = {
+        "ok": False,
+        "errors": list(plan["errors"]),
+        "warnings": list(plan["warnings"]),
+        "job_dir": job_dir,
+        "job": job,
+        "run_id": run_id,
+        "pid": None,
+        "command": None,
+        "output": None,
+    }
+    state = _read_state(state_file)
+    if state and _job_process(state):
+        result["errors"].append(f"The run {job} is already running (process {state['pid']}): stop it first")
+    elif plan["job"]["exists"] and not overwrite:
+        result["errors"].append(f"The run {job} already exists in {job_dir}: give another run id, or overwrite it")
+    if result["errors"]:
+        return result
+
+    os.makedirs(os.path.dirname(state_file), exist_ok=True)
+    if isinstance(config, str):
+        config_file = os.path.abspath(config)
+    else:  # the job reads its configuration from a file
+        config_file = os.path.join(os.path.dirname(state_file), f"{job}.yaml")
+        with open(config_file, "w", encoding="utf-8") as f:
+            f.write((config if isinstance(config, CN) else CN(config)).dump())
+
+    gpu = _normalize_gpu_arg(gpu)
+    args = ["--config", config_file, "--result_dir", os.path.abspath(result_dir), "--name", name]
+    args += ["--run_id", str(run_id)]
+    if gpu:
+        args += ["--gpu", gpu]
+    n_gpus = len(gpu.split(",")) if gpu else 1
+    if n_gpus > 1:  # one process per GPU, with torch.distributed.run as BiaPy's documentation does
+        with socket.socket() as s:  # a free port for those processes to talk
+            s.bind(("", 0))
+            port = s.getsockname()[1]
+        command = [
+            sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={n_gpus}", f"--master_port={port}",
+            "--no-python", *_BIAPY_COMMAND, *args
+        ]
+    else:
+        command = [*_BIAPY_COMMAND, *args]
+
+    if os.name == "nt":  # Windows: Ctrl+C in this console doesn't stop it, and it opens no window
+        detached = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+    else:  # Linux and macOS: in its own session, so closing this terminal doesn't stop it
+        detached = {"start_new_session": True}
+    # In UTF-8, as it is read (on Windows, Python writes to files in the system's encoding, which may not print all)
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    with open(output, "wb") as out:  # the job keeps the file open, this process doesn't need it
+        process = subprocess.Popen(
+            command, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, **detached
+        )
+    # Reap it when it ends: otherwise, while this process lives (e.g. the MCP server), it stays a zombie that seems
+    # to be running to anyone checking its pid
+    threading.Thread(target=process.wait, daemon=True).start()
+    try:
+        create_time = psutil.Process(process.pid).create_time()
+    except psutil.Error:  # it already ended
+        create_time = None
+    _write_state(
+        state_file,
+        {
+            "job": job,
+            "pid": process.pid,
+            "create_time": create_time,
+            "command": command,
+            "output": output,
+            "started": datetime.datetime.now().isoformat(timespec="seconds"),
+            "stopped_by_user": False,
+        },
+    )
+    result.update(ok=True, pid=process.pid, command=command, output=output)
+    return result
+
+
+def _progress(text: str) -> dict:
+    """
+    Where a job is, from what BiaPy printed (``text``): the same lines BiaPy-GUI follows.
+
+    * ``phase``: ``"test"`` once it started loading the test data, ``"train"`` once it started the first epoch, or
+      None before.
+    * ``epoch`` and ``epochs``: the epoch it is in, of ``TRAIN.EPOCHS`` (``~~~ Epoch 12/100 ~~~``, counted from 1).
+    * ``elapsed`` and ``estimated_total``: the training time so far and the estimated total, as BiaPy prints them
+      after each epoch (``[Time] <epoch> <elapsed>/<estimated total>``, e.g. ``"38.8m"`` and ``"21.7h"``).
+    * ``test_images``: the test images processed so far (not printed in classification).
+    """
+    epochs = re.findall(r"~~~ Epoch (\d+)/(\d+) ~~~", text)
+    times = re.findall(r"\[Time\] \S+ (\S+)/(\S+)", text)
+    test_start = text.rfind("#   LOAD TEST DATA   #")
+    test_images = text.count("Processing image", test_start) if test_start >= 0 else None
+    return {
+        "phase": "test" if test_start >= 0 else "train" if epochs else None,
+        "epoch": int(epochs[-1][0]) if epochs else None,
+        "epochs": int(epochs[-1][1]) if epochs else None,
+        "elapsed": times[-1][0] if times else None,
+        "estimated_total": times[-1][1] if times else None,
+        "test_images": test_images,
+    }
+
+
+def _resources(process) -> dict:
+    """The CPU, RAM and GPU memory used now by ``process`` (a ``psutil.Process``) and the processes it started."""
+    import psutil
+
+    try:
+        children = process.children(recursive=True)
+    except psutil.Error:  # it ended meanwhile
+        children = []
+    processes = [process] + children
+    for p in processes:  # the CPU used is measured from here
+        try:
+            p.cpu_percent()
+        except psutil.Error:  # it ended meanwhile
+            continue
+    time.sleep(0.1)
+    cpu, ram = 0.0, 0
+    for p in processes:
+        try:
+            cpu += p.cpu_percent()
+            ram += p.memory_info().rss
+        except psutil.Error:
+            continue
+    gpu_memory = None
+    try:
+        found = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+        pids = {p.pid for p in processes}
+        used = [line.split(",") for line in found.splitlines() if line.strip()]
+        gpu_memory = sum(int(mb) for pid, mb in used if int(pid) in pids)
+    except (OSError, ValueError, subprocess.SubprocessError):  # no NVIDIA GPU, or nvidia-smi not found
+        pass
+    return {"cpu_percent": round(cpu, 1), "ram_bytes": ram, "gpu_memory_mb": gpu_memory}
+
+
+def job_status(job_dir: str, run_id: Optional[int] = None) -> dict:
+    """
+    Say whether a BiaPy job is running, where it is (training epoch, test images) and, if it failed, why.
+
+    It works best with the jobs launched with :func:`run_job`. Of the jobs run otherwise (``biapy --config ...``,
+    BiaPy-GUI), it only knows what their log says: whether they finished and where they are.
+
+    Parameters
+    ----------
+    job_dir : str
+        Folder of the job, ``<result_dir>/<name>``.
+    run_id : int, optional
+        Run to describe. By default, the one launched last with :func:`run_job`, or else the one run last.
+
+    Returns
+    -------
+    dict
+        * ``job`` (``<name>_<run_id>``) and ``run_id``.
+        * ``state``: ``"starting"`` (loading data, building the model), ``"training"`` or ``"testing"`` while it
+          runs; ``"completed"`` (it printed ``FINISHED JOB``), ``"stopped"`` (by :func:`stop_job`) or ``"failed"``
+          after. ``"unknown"`` for a job not launched with :func:`run_job` that didn't finish: it may be running or
+          have stopped.
+        * ``pid``: its process, or None if it is not running.
+        * ``progress``: where it is, from what it printed (see :func:`_progress`), and the values of its ``last``
+          epoch, as in :func:`inspect_results`.
+        * ``resources``: ``cpu_percent``, ``ram_bytes`` and ``gpu_memory_mb`` it uses now, or None if it is not
+          running.
+        * ``error``: if it failed, the end of what it printed (the error), or None.
+        * ``output``: the file with all it printed (errors too), or its log if it was not launched with
+          :func:`run_job`.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``job_dir`` is not a folder, or it holds no run (or not ``run_id``).
+    """
+    job_dir = os.path.abspath(job_dir)
+    if not os.path.isdir(job_dir):
+        raise FileNotFoundError(f"Job folder not found: {job_dir}")
+    if run_id is None:
+        run_id = _launched_run(job_dir)
+    if run_id is None:
+        run_id = inspect_results(job_dir, statistics=False)["run_id"]
+    job = f"{os.path.basename(job_dir)}_{run_id}"
+    state_file, output = _job_files(job_dir, job)
+    state = _read_state(state_file)
+    process = _job_process(state) if state else None
+
+    try:
+        results = inspect_results(job_dir, run_id, statistics=False)
+    except FileNotFoundError:  # no log yet
+        if not state:
+            raise
+        results = None
+    # The log of an earlier execution of this run (written over by this one) doesn't tell about this one
+    if results and state and os.path.getmtime(results["log"]) < (state["create_time"] or 0):
+        results = None
+
+    text_file = output if state else results["log"]
+    text = ""
+    if os.path.isfile(text_file):
+        with open(text_file, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    progress = _progress(text)
+    if results and (results["config"] or {}).get("workflow") == "CLASSIFICATION":
+        progress["test_images"] = None  # it doesn't print the images it processes
+    training = results["training"] if results else None
+    progress["last"] = training["last"] if training else None
+
+    if results and results["finished"]:
+        status = "completed"
+    elif process:
+        status = {"test": "testing", "train": "training"}.get(progress["phase"], "starting")
+    elif state:
+        status = "stopped" if state["stopped_by_user"] else "failed"
+    else:
+        status = "unknown"
+
+    error = None
+    if status == "failed":
+        # Python prints the error last: from its last 'Traceback', or the last lines
+        start = text.rfind("Traceback (most recent call last)")
+        error = "\n".join(text[max(start, 0):].strip().splitlines()[-30:]) or None
+
+    return {
+        "job": job,
+        "run_id": run_id,
+        "state": status,
+        "pid": process.pid if process else None,
+        "progress": progress,
+        "resources": _resources(process) if process else None,
+        "error": error,
+        "output": text_file,
+    }
+
+
+def stop_job(job_dir: str, run_id: Optional[int] = None, timeout: float = 30) -> dict:
+    """
+    Stop a job launched with :func:`run_job`, and the processes it started (e.g. one per GPU).
+
+    It is asked to end and, if it is still running after ``timeout`` seconds, killed. BiaPy doesn't save anything when
+    asked to end: the checkpoints are the ones it saved before (a checkpoint being written at that moment may be left
+    incomplete). :func:`job_status` says ``"stopped"`` afterwards.
+
+    Parameters
+    ----------
+    job_dir : str
+        Folder of the job, ``<result_dir>/<name>``.
+    run_id : int, optional
+        Run to stop. By default, the one launched last with :func:`run_job`.
+    timeout : float, optional
+        Seconds to wait for it to end before killing it.
+
+    Returns
+    -------
+    dict
+        * ``job`` (``<name>_<run_id>``) and ``run_id``.
+        * ``was_running``: whether it was running (if not, nothing was done).
+        * ``killed``: whether it had to be killed, because it didn't end within ``timeout``.
+
+    Raises
+    ------
+    FileNotFoundError
+        If no run of ``job_dir`` (or not ``run_id``) was launched with :func:`run_job`.
+    """
+    import psutil
+
+    job_dir = os.path.abspath(job_dir)
+    if run_id is None:
+        run_id = _launched_run(job_dir)
+    job = f"{os.path.basename(job_dir)}_{run_id}"
+    state_file, _ = _job_files(job_dir, job)
+    state = _read_state(state_file) if run_id is not None else None
+    if state is None:
+        if run_id is None:
+            raise FileNotFoundError(f"No run of {job_dir} was launched with 'biapy run'")
+        raise FileNotFoundError(f"Run {run_id} of {job_dir} was not launched with 'biapy run'")
+
+    process = _job_process(state)
+    if process is None:
+        return {"job": job, "run_id": run_id, "was_running": False, "killed": False}
+
+    # Before stopping it, so that job_status never says it failed
+    state["stopped_by_user"] = True
+    _write_state(state_file, state)
+    processes = [process] + process.children(recursive=True)
+    for p in processes:  # SIGTERM on Linux and macOS, TerminateProcess on Windows
+        try:
+            p.terminate()
+        except psutil.Error:
+            continue
+    _, alive = psutil.wait_procs(processes, timeout=timeout)
+    for p in alive:
+        try:
+            p.kill()
+        except psutil.Error:
+            continue
+    psutil.wait_procs(alive, timeout=5)
+    return {"job": job, "run_id": run_id, "was_running": True, "killed": bool(alive)}

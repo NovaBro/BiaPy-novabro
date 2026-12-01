@@ -21,6 +21,7 @@ import os
 import warnings
 import math
 import re
+import threading
 import torch
 import torch.nn as nn
 from torchinfo import summary
@@ -30,6 +31,7 @@ from yacs.config import CfgNode as CN
 import ast
 from collections import deque, defaultdict
 import requests
+import pooch
 import sys
 import importlib
 import yaml
@@ -40,6 +42,8 @@ from bioimageio.spec.model.v0_4 import ModelDescr as ModelDescr_v0_4
 from bioimageio.spec.model.v0_5 import ModelDescr as ModelDescr_v0_5
 from bioimageio.spec import load_description
 from bioimageio.spec.model import v0_4, v0_5
+
+from biapy.models.vit_backbones.common import load_pretrained_vit_backbone, vit_backbones_with_weights
 
 def build_model(
     cfg: CN, 
@@ -258,7 +262,7 @@ def build_model(
             image_shape=cfg.DATA.PATCH_SIZE,
             output_channels=output_channels,
             variant=cfg.MODEL.STUNET.VARIANT,
-            deep_supervision=False,
+            deep_supervision=cfg.MODEL.STUNET.DEEP_SUPERVISION,
             explicit_activations=False,
             head_activations=head_activations,
             output_channel_info=output_channel_info,
@@ -270,6 +274,10 @@ def build_model(
             args["dims"] = cfg.MODEL.STUNET.DIMS
             args["pool_op_kernel_sizes"] = cfg.MODEL.STUNET.POOL_OP_KERNEL_SIZES
             args["conv_kernel_sizes"] = cfg.MODEL.STUNET.CONV_KERNEL_SIZES
+            if cfg.MODEL.STUNET.CLASS_SET_CHANNEL_IDXS:
+                args["class_set_idxs"] = cfg.MODEL.STUNET.CLASS_SET_CHANNEL_IDXS
+                args["class_set_out_channels"] = cfg.MODEL.STUNET.CLASS_SET_OUT_CHANNELS
+                args["class_set_pooling"] = cfg.MODEL.STUNET.CLASS_SET_POOLING
         model = build_stunet(**args) # type: ignore
     else:
         if modelname == "simple_cnn":
@@ -277,11 +285,20 @@ def build_model(
                 image_shape=cfg.DATA.PATCH_SIZE,
                 activation=cfg.MODEL.ACTIVATION.lower(),
                 n_classes=cfg.DATA.N_CLASSES,
+                explicit_activations=False,
+                head_activations=head_activations,
+                output_channel_info=output_channel_info,
             )
             model = simple_CNN(**args)  # type: ignore
             callable_model = simple_CNN  # type: ignore
         elif "efficientnet" in modelname:
-            args = dict(efficientnet_name=cfg.MODEL.ARCHITECTURE.lower(), n_classes=cfg.DATA.N_CLASSES)
+            args = dict(
+                efficientnet_name=cfg.MODEL.ARCHITECTURE.lower(),
+                n_classes=cfg.DATA.N_CLASSES,
+                explicit_activations=False,
+                head_activations=head_activations,
+                output_channel_info=output_channel_info,
+            )
             model = efficientnet(**args)  # type: ignore
             callable_model = efficientnet  # type: ignore
         elif modelname == "vit":
@@ -304,11 +321,10 @@ def build_model(
                     drop_rate=cfg.MODEL.DROPOUT_VALUES[0],
                 )
                 args.update(args2)
-                model = VisionTransformer(**args)  # type: ignore
-                callable_model = VisionTransformer  # type: ignore
             else:
-                model = eval(cfg.MODEL.VIT_MODEL)(**args)
-                callable_model = eval(cfg.MODEL.VIT_MODEL)
+                args["vit_model"] = cfg.MODEL.VIT_MODEL
+            model = VisionTransformer(**args)  # type: ignore
+            callable_model = VisionTransformer  # type: ignore
         elif modelname == "multiresunet":
             args = dict(
                 input_channels=cfg.DATA.PATCH_SIZE[-1],
@@ -316,6 +332,8 @@ def build_model(
                 alpha=1.67,
                 z_down=cfg.MODEL.Z_DOWN,
                 output_channels=output_channels,
+                output_channel_info=output_channel_info,
+                head_activations=head_activations,
                 explicit_activations=False,
             )
             if cfg.PROBLEM.TYPE == "SUPER_RESOLUTION":
@@ -349,6 +367,44 @@ def build_model(
             )
             model = UNETR(**args)  # type: ignore
             callable_model = UNETR  # type: ignore
+        elif modelname in ["dpt", "vit_readout"]:
+            args = dict(
+                input_shape=cfg.DATA.PATCH_SIZE,
+                patch_size=cfg.MODEL.VIT_TOKEN_SIZE,
+                embed_dim=cfg.MODEL.VIT_EMBED_DIM,
+                depth=cfg.MODEL.VIT_NUM_LAYERS,
+                num_heads=cfg.MODEL.VIT_NUM_HEADS,
+                mlp_ratio=cfg.MODEL.VIT_MLP_RATIO,
+                vit_model=cfg.MODEL.VIT_MODEL,
+                token_stride=cfg.MODEL.VIT_TOKEN_STRIDE,
+                drop_path_rate=cfg.MODEL.VIT_DROP_PATH_RATE,
+                grad_checkpointing=cfg.MODEL.VIT_GRAD_CHECKPOINTING,
+                normalization=cfg.MODEL.NORMALIZATION,
+                decoder_activation=cfg.MODEL.ACTIVATION.lower(),
+                output_channels=output_channels,
+                output_channel_info=output_channel_info,
+                head_activations=head_activations,
+                explicit_activations=False,
+                return_one_tensor=False,
+            )
+            if modelname == "dpt":
+                args.update(
+                    layers=list(cfg.MODEL.DPT.LAYERS),
+                    features=cfg.MODEL.DPT.FEATURES,
+                    reassemble_channels=list(cfg.MODEL.DPT.REASSEMBLE_CHANNELS),
+                    readout=cfg.MODEL.DPT.READOUT,
+                )
+                callable_model = DPT  # type: ignore
+            else:
+                args.update(
+                    readout_features=cfg.MODEL.VIT_READOUT.FEATURES,
+                    refine_layers=cfg.MODEL.VIT_READOUT.REFINE_LAYERS,
+                    input_skip=cfg.MODEL.VIT_READOUT.INPUT_SKIP,
+                    k_size=cfg.MODEL.KERNEL_SIZE,
+                    dropout=cfg.MODEL.DROPOUT_VALUES[0],
+                )
+                callable_model = ViTReadout  # type: ignore
+            model = callable_model(**args)  # type: ignore
         elif modelname == "edsr":
             args = dict(
                 ndim=ndim,
@@ -398,6 +454,25 @@ def build_model(
             )
             model = wdsr(**args)  # type: ignore
             callable_model = wdsr  # type: ignore
+        elif modelname == "wavelettention":
+            args = dict(
+                img_size=cfg.DATA.PATCH_SIZE[:ndim],
+                in_chans=cfg.DATA.PATCH_SIZE[-1],
+                upscale=cfg.PROBLEM.SUPER_RESOLUTION.UPSCALING if cfg.PROBLEM.TYPE == "SUPER_RESOLUTION" else 1,
+                embed_dim=cfg.MODEL.WAVELETTENTION_EMBED_DIM,
+                depths=cfg.MODEL.WAVELETTENTION_DEPTHS,
+                num_heads=cfg.MODEL.WAVELETTENTION_NUM_HEADS,
+                window_size=cfg.MODEL.WAVELETTENTION_WINDOW_SIZE,
+                compress_ratio=cfg.MODEL.WAVELETTENTION_COMPRESS_RATIO,
+                squeeze_factor=cfg.MODEL.WAVELETTENTION_SQUEEZE_FACTOR,
+                conv_scale=cfg.MODEL.WAVELETTENTION_CONV_SCALE,
+                overlap_ratio=cfg.MODEL.WAVELETTENTION_OVERLAP_RATIO,
+                mlp_ratio=cfg.MODEL.WAVELETTENTION_MLP_RATIO,
+                upsampler="pixelshuffle",
+                ndim=ndim,
+            )
+            model = Wavelettention(**args)  # type: ignore
+            callable_model = Wavelettention  # type: ignore
         elif modelname == "mae":
             args = dict(
                 img_size=cfg.DATA.PATCH_SIZE[0],
@@ -458,6 +533,7 @@ def build_model(
                 args = dict(
                     generator=generator,
                     discriminator_arch=cfg.MODEL.NAFNET.ARCHITECTURE_D,
+                    ndim=ndim,
                     patchgan_base_filters=cfg.MODEL.NAFNET.PATCHGAN.BASE_FILTERS,
                     out_channels=sum(output_channels),
                 )
@@ -465,11 +541,17 @@ def build_model(
             else:
                 args = dict(
                     img_channel=cfg.DATA.PATCH_SIZE[-1],
-                    width=cfg.MODEL.NAFNET.WIDTH,
+                    ndim=ndim,
+                    feature_maps=cfg.MODEL.FEATURE_MAPS,
+                    drop_values=cfg.MODEL.DROPOUT_VALUES,
+                    k_size=cfg.MODEL.KERNEL_SIZE,
+                    z_down=cfg.MODEL.Z_DOWN,
+                    yx_down=cfg.MODEL.YX_DOWN,
+                    isotropy=cfg.MODEL.ISOTROPY,
+                    larger_io=cfg.MODEL.LARGER_IO,
                     middle_blk_num=cfg.MODEL.NAFNET.MIDDLE_BLK_NUM,
                     enc_blk_nums=cfg.MODEL.NAFNET.ENC_BLK_NUMS,
                     dec_blk_nums=cfg.MODEL.NAFNET.DEC_BLK_NUMS,
-                    drop_out_rate=cfg.MODEL.DROPOUT_VALUES[0],
                     dw_expand=cfg.MODEL.NAFNET.DW_EXPAND,
                     ffn_expand=cfg.MODEL.NAFNET.FFN_EXPAND,
                     discriminator_arch=cfg.MODEL.NAFNET.ARCHITECTURE_D,
@@ -479,21 +561,35 @@ def build_model(
                 )
                 callable_model = NAFNet   # type: ignore
                 model = callable_model(**args)  # type: ignore
+        elif modelname == "rdbm":
+            args = dict(
+                image_shape=cfg.DATA.PATCH_SIZE,
+                output_channels=output_channels,
+                base_dim=cfg.MODEL.RDBM.BASE_DIM,
+                dim_mults=cfg.MODEL.RDBM.DIM_MULTS,
+                timesteps=cfg.MODEL.RDBM.TIMESTEPS,
+                sampling_timesteps=cfg.MODEL.RDBM.SAMPLING_TIMESTEPS,
+                lamb=cfg.MODEL.RDBM.LAMB,
+            )
+            callable_model = RDBM  # type: ignore
+            model = callable_model(**args)  # type: ignore
 
     # Initialize the ViT backbone with pretrained weights, if requested. It is done here, and not
     # within the models, so the architectures stay self-contained (e.g. when they are exported to
     # the BioImage Model Zoo, where the weights shipped are the trained ones).
-    vit_backbone = cfg.MODEL.VIT_MODEL if modelname == "vit" else cfg.MODEL.UNETR_VIT_MODEL
-    if modelname in ["vit", "unetr"] and vit_backbone == "sam3_vit" and cfg.MODEL.VIT_PRETRAINED_WEIGHTS != "":
+    vit_backbone = cfg.MODEL.UNETR_VIT_MODEL if modelname == "unetr" else cfg.MODEL.VIT_MODEL
+    if (
+        modelname in ["vit", "unetr", "dpt", "vit_readout"]
+        and vit_backbone in vit_backbones_with_weights()
+        and cfg.MODEL.VIT_PRETRAINED_WEIGHTS != ""
+    ):
         if cfg.MODEL.LOAD_CHECKPOINT:
             print(
-                "Skipping the download of SAM 3's pretrained weights, as 'MODEL.LOAD_CHECKPOINT' is enabled "
-                "and the checkpoint loaded afterwards would replace them"
+                f"Skipping the download of '{vit_backbone}' pretrained weights, as 'MODEL.LOAD_CHECKPOINT' is "
+                "enabled and the checkpoint loaded afterwards would replace them"
             )
         else:
-            from biapy.models.sam3_vit import load_sam3_pretrained_encoder
-
-            load_sam3_pretrained_encoder(model, weights=cfg.MODEL.VIT_PRETRAINED_WEIGHTS)
+            load_pretrained_vit_backbone(model, vit_backbone, cfg.MODEL.VIT_PRETRAINED_WEIGHTS)
 
     # Check the network created
     model.to(device)
@@ -537,6 +633,91 @@ def build_model(
         init_embedding_output(model, n_sigma=2 if cfg.PROBLEM.NDIM == "2D" else 3, output_channel_info=output_channel_info)
 
     return model, str(callable_model.__name__), collected_sources, all_import_lines, scanned_files, args, network_stride  # type: ignore
+
+
+# Variables outside MODEL that also shape the network: its output heads (how many, their channels, one decoder each),
+# the classes, the upsampling and the contrastive projection head. Per PROBLEM.TYPE, plus "all".
+ARCH_KEYS_OUTSIDE_MODEL = {
+    "all": ["LOSS.CONTRAST.ENABLE", "LOSS.CONTRAST.PROJ_DIM"],
+    "SEMANTIC_SEG": ["DATA.N_CLASSES"],
+    "INSTANCE_SEG": [
+        "DATA.N_CLASSES",
+        "PROBLEM.INSTANCE_SEG.CHANNELS_PER_HEAD_INFO",
+        "PROBLEM.INSTANCE_SEG.SEPARATED_DECODERS_PER_HEAD",
+        "PROBLEM.INSTANCE_SEG.SEPARATED_DECODERS_DIVIDE_FEATURE_MAPS",
+    ],
+    "DETECTION": [
+        "DATA.N_CLASSES",
+        "PROBLEM.DETECTION.SEPARATED_DECODERS_PER_HEAD",
+        "PROBLEM.DETECTION.SEPARATED_DECODERS_DIVIDE_FEATURE_MAPS",
+    ],
+    "IMAGE_TO_IMAGE": [
+        "PROBLEM.IMAGE_TO_IMAGE.OUTPUT_CHANNELS",
+        "PROBLEM.IMAGE_TO_IMAGE.CHANNELS_PER_HEAD_INFO",
+        "PROBLEM.IMAGE_TO_IMAGE.SEPARATED_DECODERS_PER_HEAD",
+        "PROBLEM.IMAGE_TO_IMAGE.SEPARATED_DECODERS_DIVIDE_FEATURE_MAPS",
+    ],
+    "SUPER_RESOLUTION": ["PROBLEM.SUPER_RESOLUTION.UPSCALING"],
+    "CLASSIFICATION": ["DATA.N_CLASSES"],
+}
+# MODEL variables that are about this job, not the architecture: kept when the architecture is loaded from a checkpoint
+JOB_KEYS_IN_MODEL = ["BMZ", "OUT_CHECKPOINT_FORMAT", "SKIP_UNMATCHED_LAYERS"]
+
+
+def load_model_arch_from_checkpoint(cfg: CN, checkpoint_cfg: CN):
+    """
+    Sets in ``cfg`` the model architecture of a checkpoint ("model_arch" in MODEL.ITEMS_TO_LOAD_FROM_CHECKPOINT), so the
+    network is built as it was trained (e.g. with its two heads) whatever ``cfg`` says: MODEL (but
+    :data:`JOB_KEYS_IN_MODEL`) and the variables outside it that shape the network (:data:`ARCH_KEYS_OUTSIDE_MODEL`).
+    A different value of these in ``cfg`` is replaced, with a warning; with MODEL.SKIP_UNMATCHED_LAYERS they are kept
+    instead (e.g. to train new heads).
+
+    Parameters
+    ----------
+    cfg : YACS CN object
+        Configuration of the job, modified in place.
+
+    checkpoint_cfg : YACS CN object
+        Configuration the checkpoint was trained with, in the current BiaPy version's format.
+    """
+    from biapy.utils.misc import update_dict_with_existing_keys
+
+    job_keys = {k: cfg.MODEL[k].clone() if isinstance(cfg.MODEL[k], CN) else cfg.MODEL[k] for k in JOB_KEYS_IN_MODEL}
+    update_dict_with_existing_keys(cfg["MODEL"], checkpoint_cfg["MODEL"])
+    for k, v in job_keys.items():
+        cfg["MODEL"][k] = v
+
+    def plain(v):
+        return [plain(x) for x in v] if isinstance(v, (list, tuple)) else v
+
+    def lookup(c, key):
+        for p in key.split("."):
+            c = c[p]
+        return c
+
+    keys = ARCH_KEYS_OUTSIDE_MODEL["all"] + ARCH_KEYS_OUTSIDE_MODEL.get(cfg.PROBLEM.TYPE, [])
+    for key in keys:
+        try:
+            saved = lookup(checkpoint_cfg, key)
+        except (KeyError, TypeError):
+            continue  # older checkpoint without it
+        current = lookup(cfg, key)
+        if plain(saved) == plain(current):
+            continue
+        if isinstance(current, tuple) and isinstance(saved, list):
+            saved = tuple(saved)
+        if cfg.MODEL.SKIP_UNMATCHED_LAYERS:
+            print(
+                "WARNING: '{}' is {} here but {} in the checkpoint. As MODEL.SKIP_UNMATCHED_LAYERS is set, this "
+                "configuration's value is kept: the layers that do not match are not loaded".format(key, current, saved)
+            )
+            continue
+        print(
+            "WARNING: '{}' is {} here but {} in the checkpoint: the checkpoint's value is used, as the model "
+            "architecture is loaded from it (MODEL.ITEMS_TO_LOAD_FROM_CHECKPOINT)".format(key, current, saved)
+        )
+        *path, last = key.split(".")
+        lookup(cfg, ".".join(path))[last] = saved
 
 
 def init_embedding_output(model: nn.Module, n_sigma: int = 2, output_channel_info: Optional[List[str]] = None) -> None:
@@ -660,7 +841,7 @@ def extract_model(
         visited_files.add(filepath)
         scanned_files.append(filepath)
 
-        with open(filepath, "r") as f:
+        with open(filepath, "r", encoding="utf-8") as f:
             source_lines = f.readlines()
         source_text = "".join(source_lines)
         tree = ast.parse(source_text, filename=filepath)
@@ -748,7 +929,7 @@ def extract_model(
     # The order is not the discovery order: the generated file is executed top to bottom, so a
     # definition whose body is evaluated at import time (a module-level constant, a base class,
     # a decorator or a default argument) must appear after everything it references. For instance
-    # `UNETR_VIT_MODELS` builds its "sam3_vit" entry out of `SAM3_VIT_PARAMS`, and writing it
+    # `VIT_BACKBONES` builds its "sam3_vit" entry out of `SAM3_VIT_PARAMS`, and writing it
     # first raises a NameError as soon as the model file is imported. A post-order DFS gives that
     # guarantee whatever the order in which the names show up.
     definition_list: List[Tuple[str, str]] = []
@@ -999,6 +1180,287 @@ def update_bmz_model_kwargs_to_biapy(new_biapy_model_kwargs: Dict, model: ModelD
             bmz_model_kwargs[k] = v
     return bmz_model_kwargs
 
+# bioimageio.spec finds a zoo model by its id (e.g. "playful-scorpion") only through Hypha's ".../files/rdf.yaml" and,
+# failing that, an id_map.json that is no longer updated (since 2025-09). But the zoo stores the description of a model
+# with the name it was uploaded with ("bioimageio.yaml" in many recent ones), so those models are found by looking for it
+# among the model's files.
+BMZ_HYPHA_FILES_URL = "https://hypha.aicell.io/bioimage-io/artifacts/{}/files/"
+# Names the description of a zoo model usually has, tried first; any other YAML file of the model is checked after them
+BMZ_DESCRIPTION_NAMES = ["rdf.yaml", "bioimageio.yaml"]
+# Description URL found for each model id (the search checks many models, and the same model is loaded several times)
+_bmz_description_urls: Dict[str, str] = {}
+# bioimageio.spec's YAML parser is not thread-safe: descriptions loaded at the same time (e.g. the models checked in
+# parallel by BiaPy-Fiji's search) mix up their parsing and fail at random, so they are loaded one at a time
+_load_description_lock = threading.Lock()
+
+
+def _locked_load_description(source: str, **kwargs):
+    """:func:`bioimageio.spec.load_description`, one call at a time (see :data:`_load_description_lock`)."""
+    with _load_description_lock:
+        return load_description(source, **kwargs)
+
+
+def bmz_model_files(model_id: str, timeout: int = 30) -> List[Dict]:
+    """
+    Files of a BioImage Model Zoo model, as the zoo lists them.
+
+    Parameters
+    ----------
+    model_id : str
+        Model id (nickname), e.g. ``"playful-scorpion"``.
+
+    timeout : int
+        Timeout of the HTTP request in seconds.
+
+    Returns
+    -------
+    files : list of dict
+        Each file's ``name``, ``size`` (bytes) and ``last_modified``.
+
+    Raises
+    ------
+    requests.RequestException
+        If they could not be listed (e.g. no connection).
+    """
+    r = requests.get(BMZ_HYPHA_FILES_URL.format(model_id), timeout=timeout)
+    r.raise_for_status()
+    return [
+        {"name": str(f["name"]), "size": int(f.get("size") or 0), "last_modified": f.get("last_modified")}
+        for f in r.json()
+        if isinstance(f, dict) and f.get("type", "file") == "file"
+    ]
+
+
+# Folder where download_bmz_model keeps the zoo models, one folder per model id (the system's cache folder)
+BMZ_MODELS_CACHE = os.path.join(str(pooch.os_cache("biapy")), "bmz_models")
+# Written in a model's folder once all its files are there: the files of the zoo it has and its description
+BMZ_DOWNLOADED_FILE = "biapy_download.json"
+
+
+def downloaded_bmz_model(model_id: str, folder: Optional[str] = None) -> Optional[str]:
+    """
+    Description of a zoo model downloaded with :func:`download_bmz_model`, or ``None`` if it was not (completely).
+
+    Parameters
+    ----------
+    model_id : str
+        Model id (nickname).
+
+    folder : str, optional
+        Folder of the model. By default ``BMZ_MODELS_CACHE/<model_id>``.
+
+    Returns
+    -------
+    path : str or None
+        Path of its description (to use as ``MODEL.BMZ.SOURCE_MODEL_ID``).
+    """
+    folder = folder or os.path.join(BMZ_MODELS_CACHE, model_id)
+    try:
+        with open(os.path.join(folder, BMZ_DOWNLOADED_FILE), "r", encoding="utf8") as f:
+            path = os.path.join(folder, yaml.safe_load(f)["description"])
+    except Exception:
+        return None
+    return path if os.path.isfile(path) else None
+
+
+def download_bmz_model(
+    model_id: str,
+    folder: Optional[str] = None,
+    callback: Optional[Callable[[int, int], Any]] = None,
+    timeout: int = 30,
+) -> str:
+    """
+    Downloads the files of a BioImage Model Zoo model, to load it later without the network (and much faster): its
+    description, as ``MODEL.BMZ.SOURCE_MODEL_ID``. The files already downloaded and unchanged in the zoo are kept; with
+    no connection, the model downloaded before is used.
+
+    Parameters
+    ----------
+    model_id : str
+        Model id (nickname), e.g. ``"playful-scorpion"``.
+
+    folder : str, optional
+        Where to put its files. By default ``BMZ_MODELS_CACHE/<model_id>``, in the system's cache folder.
+
+    callback : callable, optional
+        Called as ``callback(bytes_done, bytes_total)`` while downloading.
+
+    timeout : int
+        Timeout of each HTTP request in seconds.
+
+    Returns
+    -------
+    path : str
+        Path of the model's description.
+    """
+    folder = folder or os.path.join(BMZ_MODELS_CACHE, model_id)
+    marker = os.path.join(folder, BMZ_DOWNLOADED_FILE)
+    try:
+        files = bmz_model_files(model_id, timeout=timeout)
+    except requests.RequestException:
+        path = downloaded_bmz_model(model_id, folder)
+        if path is None:
+            raise
+        return path
+    try:
+        with open(marker, "r", encoding="utf8") as f:
+            had = {(x["name"], x["size"], x["last_modified"]) for x in yaml.safe_load(f)["files"]}
+    except Exception:
+        had = set()
+    todo = [
+        f
+        for f in files
+        if (f["name"], f["size"], f["last_modified"]) not in had or not os.path.isfile(os.path.join(folder, f["name"]))
+    ]
+    os.makedirs(folder, exist_ok=True)
+    # The files that are there, and the description once they all are (downloaded_bmz_model)
+    kept = [f for f in files if f not in todo]
+
+    def save(description=None):
+        with open(marker, "w", encoding="utf8") as out:
+            yaml.safe_dump({"description": description, "files": kept}, out)
+
+    total, done = sum(f["size"] for f in todo), 0
+    base = BMZ_HYPHA_FILES_URL.format(model_id)
+    for f in todo:
+        part = os.path.join(folder, f["name"] + ".part")
+        with requests.get(base + f["name"], stream=True, timeout=timeout) as r:
+            r.raise_for_status()
+            with open(part, "wb") as out:
+                for chunk in r.iter_content(chunk_size=1 << 20):
+                    out.write(chunk)
+                    done += len(chunk)
+                    if callback is not None:
+                        callback(done, total)
+        os.replace(part, os.path.join(folder, f["name"]))
+        kept.append(f)
+        save()
+    url = find_bmz_description_url(model_id, timeout=timeout)
+    if url is None:
+        raise ValueError("The BioImage Model Zoo model '{}' has no description among its files".format(model_id))
+    save(url.rsplit("/", 1)[-1])
+    return os.path.join(folder, url.rsplit("/", 1)[-1])
+
+
+def find_bmz_description_url(model_id: str, timeout: int = 30) -> Optional[str]:
+    """
+    URL of the description (RDF) of a BioImage Model Zoo model among its files, whatever its name.
+
+    Parameters
+    ----------
+    model_id : str
+        Model id (nickname), e.g. ``"playful-scorpion"``.
+
+    timeout : int
+        Timeout of each HTTP request in seconds.
+
+    Returns
+    -------
+    url : str or None
+        URL of the description, or ``None`` if the model has none (or its files could not be listed).
+    """
+    if model_id in _bmz_description_urls:
+        return _bmz_description_urls[model_id]
+    base = BMZ_HYPHA_FILES_URL.format(model_id)
+    try:
+        files = bmz_model_files(model_id, timeout=timeout)
+    except Exception:
+        return None
+    names = [str(f.get("name", "")) for f in files]
+    yamls = [n for n in names if n.lower().endswith((".yaml", ".yml"))]
+    candidates = [n for n in BMZ_DESCRIPTION_NAMES if n in yamls]
+    candidates += sorted(n for n in yamls if n not in candidates)
+    for name in candidates:
+        try:
+            r = requests.get(base + name, timeout=timeout)
+            r.raise_for_status()
+            content = yaml.safe_load(r.text)
+        except Exception:
+            continue
+        # A description has its resource type and format version (environment.yaml and others don't)
+        if isinstance(content, dict) and content.get("type") and content.get("format_version"):
+            _bmz_description_urls[model_id] = base + name
+            return base + name
+    return None
+
+
+def _load_description(source: str, **kwargs):
+    """
+    :func:`bioimageio.spec.load_description` that also finds the zoo models whose description is not called
+    ``rdf.yaml`` (see :func:`find_bmz_description_url`).
+
+    Parameters
+    ----------
+    source : str
+        Model id, URL or file, as for :func:`bioimageio.spec.load_description`.
+
+    **kwargs
+        Passed to :func:`bioimageio.spec.load_description`.
+
+    Returns
+    -------
+    description : ResourceDescr
+        The description loaded.
+    """
+    url = _bmz_description_urls.get(source)
+    if url is not None:
+        return _locked_load_description(url, **kwargs)
+    try:
+        return _locked_load_description(source, **kwargs)
+    except Exception as e:
+        if os.path.exists(source) or not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)+", str(source)):
+            raise
+        url = find_bmz_description_url(source)
+        if url is None:
+            raise
+        try:
+            return _locked_load_description(url, **kwargs)
+        except Exception:
+            raise e
+
+
+def load_bmz_model_description(source: str) -> ModelDescr_v0_4 | ModelDescr_v0_5:
+    """
+    Description of a BioImage Model Zoo model (its id, e.g. "affable-shark", URL or file), checked: when it can't be
+    validated (e.g. a file failed to download, or the model needs a newer bioimageio.spec) bioimageio returns an
+    invalid description instead of failing, which would only break later. Here it fails with the reason.
+
+    Parameters
+    ----------
+    source : str
+        Model to load (``MODEL.BMZ.SOURCE_MODEL_ID``).
+
+    Returns
+    -------
+    model : ModelDescr
+        The model's description.
+    """
+    import bioimageio.spec
+
+    description = _load_description(source)
+    if not isinstance(description, (ModelDescr_v0_4, ModelDescr_v0_5)):
+        try:
+            details = description.validation_summary.format()
+        except Exception:
+            details = str(description)
+        if "'index_key' is expected" in details:  # bioimageio.spec < 0.5.14.3 with pydantic 2.14+
+            import pydantic
+
+            raise ValueError(
+                "The BioImage Model Zoo model '{}' could not be loaded: pydantic {} is not compatible with "
+                "bioimageio.spec {}. Install an older pydantic with: pip install \"pydantic<2.14\"".format(
+                    source, pydantic.VERSION, bioimageio.spec.__version__
+                )
+            )
+        raise ValueError(
+            "The BioImage Model Zoo model '{}' could not be loaded (bioimageio.spec {}). If a file failed to download, "
+            "run it again; otherwise the model may need another version of bioimageio.spec. Details:\n{}".format(
+                source, bioimageio.spec.__version__, details
+            )
+        )
+    return description
+
+
 def build_bmz_model(cfg: CN, model: ModelDescr_v0_4 | ModelDescr_v0_5, device: torch.device) -> nn.Module:
     """
     Build a model from Bioimage Model Zoo (BMZ).
@@ -1020,11 +1482,18 @@ def build_bmz_model(cfg: CN, model: ModelDescr_v0_4 | ModelDescr_v0_5, device: t
         Torch model.
     """
     assert model.weights.pytorch_state_dict
+    # Adapt the kwargs on (shallow) copies, so the original description, which is used as is when exporting the
+    # model again, is not changed. Not a deep copy: it would validate again the description's relative paths
     weight_spec = model.weights.pytorch_state_dict
     if isinstance(weight_spec, v0_4.PytorchStateDictWeightsDescr):
-        weight_spec.kwargs = adapt_bmz_model_kwargs(weight_spec.kwargs, model_to_consume=True)
+        weight_spec = weight_spec.model_copy(
+            update={"kwargs": adapt_bmz_model_kwargs(weight_spec.kwargs, model_to_consume=True)}
+        )
     elif isinstance(weight_spec, v0_5.PytorchStateDictWeightsDescr):
-        weight_spec.architecture.kwargs = adapt_bmz_model_kwargs(weight_spec.architecture.kwargs, model_to_consume=True)
+        architecture = weight_spec.architecture.model_copy(
+            update={"kwargs": adapt_bmz_model_kwargs(weight_spec.architecture.kwargs, model_to_consume=True)}
+        )
+        weight_spec = weight_spec.model_copy(update={"architecture": architecture})
 
     model_instance = load_torch_model(weight_spec, load_state=True, devices=[device])
 
@@ -1175,6 +1644,63 @@ def find_bmz_models(
     return out
 
 
+def read_local_bmz_model(path: str) -> Dict:
+    """
+    Read a local BMZ package into the same structure :func:`find_bmz_models` returns.
+
+    Parameters
+    ----------
+    path : str
+        Package ``.zip``, its folder or its ``rdf.yaml``/``bioimageio.yaml``.
+
+    Returns
+    -------
+    model : dict
+        RDF in ``["raw"]["manifest"]`` and ``path`` as ``nickname``.
+    """
+    rdf_names = ["rdf.yaml", "bioimageio.yaml"]
+    if os.path.isdir(path):
+        rdf_file = next((os.path.join(path, n) for n in rdf_names if os.path.isfile(os.path.join(path, n))), None)
+        if rdf_file is None:
+            raise ValueError(f"No BMZ model description ({' or '.join(rdf_names)}) found in folder: {path}")
+        with open(rdf_file, "r", encoding="utf-8") as f:
+            rdf = yaml.safe_load(f)
+    elif path.lower().endswith(".zip"):
+        import zipfile
+
+        with zipfile.ZipFile(path) as z:
+            rdf_file = next((n for n in z.namelist() if os.path.basename(n) in rdf_names), None)
+            if rdf_file is None:
+                raise ValueError(f"No BMZ model description ({' or '.join(rdf_names)}) found in package: {path}")
+            rdf = yaml.safe_load(z.read(rdf_file))
+    else:
+        with open(path, "r", encoding="utf-8") as f:
+            rdf = yaml.safe_load(f)
+    if not isinstance(rdf, dict) or rdf.get("type") != "model":
+        raise ValueError(f"'{path}' does not describe a BMZ model")
+    return {"nickname": path, "alias": None, "raw": {"manifest": rdf}}
+
+
+# BiaPy's instance channel codes that a model can output
+BIAPY_INSTANCE_CHANNELS = [
+    "F", "B", "P", "C", "H", "V", "Z", "Db", "Dc", "Dn", "D", "R", "T", "A", "M",
+    "E_offset", "E_sigma", "E_seediness", "Gv", "Gh", "Gz", "F_pre", "F_post", "F_cleft",
+]
+
+
+def _bmz_instance_channel_codes(rdf: Dict) -> Optional[List[str]]:
+    """BiaPy channel codes of a BMZ model's single output, if its channels are named with them."""
+    outputs = rdf.get("outputs") or []
+    if len(outputs) != 1:
+        return None
+    for axis in outputs[0].get("axes") or []:
+        if isinstance(axis, dict) and axis.get("type") == "channel":
+            names = [str(n) for n in axis.get("channel_names") or []]
+            if names and all(n in BIAPY_INSTANCE_CHANNELS for n in names):
+                return names
+    return None
+
+
 def check_bmz_args(
     model_ID: str,
     cfg: Optional[CN] = None,
@@ -1185,7 +1711,7 @@ def check_bmz_args(
     Parameters
     ----------
     model_ID : str
-        Model identifier. It can be either its ``DOI`` or ``nickname``.
+        Model ``DOI``, ``nickname`` or path to a local BMZ package.
 
     cfg : YACS configuration, optional
         Running configuration. When provided, the model is checked against its workflow
@@ -1204,14 +1730,17 @@ def check_bmz_args(
     workflow_info : dict
         Inferred workflow information (``workflow_type``, ``ndim``, ``nclasses``).
     """
-    # Checking BMZ model compatibility using the available model list provided by BMZ
-    matches = find_bmz_models(model_ID)
+    if os.path.exists(model_ID):
+        model_dict = read_local_bmz_model(model_ID)
+    else:
+        # Checking BMZ model compatibility using the available model list provided by BMZ
+        matches = find_bmz_models(model_ID)
 
-    if len(matches) == 0:
-        raise ValueError(f"No model found with the provided DOI/name: {model_ID}")
-    if len(matches) > 1:
-        raise ValueError(f"More than one model found with the provided DOI/name ({model_ID}). Contact BiaPy team.")
-    model_dict = matches[0]
+        if len(matches) == 0:
+            raise ValueError(f"No model found with the provided DOI/name: {model_ID}")
+        if len(matches) > 1:
+            raise ValueError(f"More than one model found with the provided DOI/name ({model_ID}). Contact BiaPy team.")
+        model_dict = matches[0]
 
     workflow_specs = None
     if cfg is not None:
@@ -1230,6 +1759,55 @@ def check_bmz_args(
         raise ValueError(f"Model {model_ID} can not be used in BiaPy. Message:\n{compat['reason_message']}\n")
 
     return compat["preproc_info"], compat["opts"], compat["workflow_info"]
+
+
+# BioImage Model Zoo models that pass the checks of check_bmz_model_compatibility() but can't be used for a workflow
+# (e.g. tagged just "segmentation", or their package is broken), so they are not offered nor used for it. Keyed by the model's nickname, each
+# with the workflows (PROBLEM.TYPE, or "all") it is excluded from and why.
+BMZ_MODEL_BLACKLIST: Dict[str, Dict[str, str]] = {
+    "wild-whale": {
+        "SEMANTIC_SEG": "it predicts the affinities of the cells' boundaries, to be used to create instances "
+        "(instance segmentation), but it is only tagged as 'segmentation'",
+    },
+    "romantic-shark": {
+        "all": "its package in the BioImage Model Zoo is incomplete (its documentation.md is missing), so it can't "
+        "be downloaded",
+    },
+}
+
+
+def bmz_model_blacklist_reason(model_rdf: Dict, workflow: str) -> Optional[str]:
+    """
+    Why the model can't be used in the workflow, if it is in :data:`BMZ_MODEL_BLACKLIST`.
+
+    Parameters
+    ----------
+    model_rdf : dict
+        Model as listed by :func:`find_bmz_models` or its RDF.
+
+    workflow : str
+        Workflow (``PROBLEM.TYPE``).
+
+    Returns
+    -------
+    reason : str or None
+        The reason, or ``None`` if the model is not excluded from the workflow.
+    """
+    m = (model_rdf.get("raw") or {}).get("manifest") or model_rdf
+    # The nickname is in different places depending on where the description comes from and its format version
+    names = {
+        model_rdf.get("nickname"),
+        model_rdf.get("alias"),
+        ((m.get("config") or {}).get("bioimageio") or {}).get("nickname"),
+        str(m.get("id") or "").split("/")[-1],
+    }
+    for name in names:
+        excluded = BMZ_MODEL_BLACKLIST.get(name) if name else None
+        if excluded:
+            reason = excluded.get(workflow, excluded.get("all"))
+            if reason:
+                return f"Model '{name}' is excluded from the {workflow} workflow in BiaPy: {reason}"
+    return None
 
 
 def check_bmz_model_compatibility(
@@ -1316,12 +1894,15 @@ def check_bmz_model_compatibility(
             pass
 
     # --------- Extract model kwargs ---------
+    # Optional in the spec
     model_kwargs = None
     if "kwargs" in weights:
         model_kwargs = weights["kwargs"]
     elif "architecture" in weights and isinstance(weights["architecture"], dict):
         model_kwargs = weights["architecture"].get("kwargs", None)
     if model_kwargs is None:
+        model_kwargs = {}
+    if not isinstance(model_kwargs, dict):
         return _result(True, f"[{specific_workflow}] Couldn't extract kwargs from model description.\n")
 
     # --------- Problem type via tags ---------
@@ -1431,8 +2012,16 @@ def check_bmz_model_compatibility(
             elif channels == 8:
                 channel_code = ["A"] # wild-whale
 
+        # Output channels named with BiaPy's channel codes (as BiaPy exports them) take precedence
+        named = _bmz_instance_channel_codes(m)
+        if named is not None:
+            channel_code = named
+
         opts["PROBLEM.INSTANCE_SEG.DATA_CHANNELS"] = channel_code
-        opts["PROBLEM.INSTANCE_SEG.DATA_CHANNEL_WEIGHTS"] = (1, 1)
+        if any(c in channel_code for c in ("Gv", "Gh", "Gz")):
+            # Cellpose flows: pad also the images of the patch size
+            opts["DATA.TEST.FORCE_PADDING"] = True
+        opts["PROBLEM.INSTANCE_SEG.DATA_CHANNEL_WEIGHTS"] = tuple([1] * len(channel_code))
         opts["PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES"] = []
         if any([x for x in ["F_pre", "F_post", "F_cleft"] if x in channel_code]):
             opts["PROBLEM.INSTANCE_SEG.TYPE"] = "synapses"
@@ -1465,13 +2054,20 @@ def check_bmz_model_compatibility(
         reason_message = f"[{specific_workflow}] no workflow tag recognized in {tags}.\n"
         return _result(True, reason_message)
 
+    # --------- Models known not to fit the workflow found ---------
+    blacklisted = bmz_model_blacklist_reason(model_rdf, workflow_info["workflow_type"])
+    if blacklisted:
+        return _result(True, f"[{specific_workflow}] {blacklisted}\n")
+
     # --------- Axes checks ---------
     axes_order = g(inputs[0], "axes")
     input_image_shape = []
 
     # Model version > 5   
     if isinstance(axes_order, str):
-        input_image_shape = inputs[0].get("shape", {}).get("min", [])
+        shape = inputs[0].get("shape", {})
+        # spec 0.4: fixed shape (list) or parametrized ({min, step})
+        input_image_shape = list(shape) if isinstance(shape, list) else shape.get("min", [])
     elif isinstance(axes_order, list):
         _axes_order = ""
         for axis in axes_order:
@@ -1481,7 +2077,7 @@ def check_bmz_model_compatibility(
                     input_image_shape += [1]
                 elif axis["type"] == "channel":
                     _axes_order += "c"
-                    input_image_shape += [1]
+                    input_image_shape += [len(axis.get("channel_names") or [None])]
                 elif "id" in axis:
                     if isinstance(axis.get("size"), int):
                         input_image_shape += [axis["size"]]
@@ -1556,6 +2152,10 @@ def check_bmz_model_compatibility(
                 ):
                     filtered_preproc_info.append(preproc)
 
+            # Clip before normalization -> PERC_CLIP. scale_range(p) -> SCALE_RANGE p (no clip), unless followed by
+            # clip(0, 1): that pair is PERC_CLIP p + min-max scale_range.
+            normalized = False
+            scale_range_perc = (0.0, 100.0)
             for preproc_info in filtered_preproc_info:
                 if key_to_find not in preproc_info:
                     reason_message = (
@@ -1564,6 +2164,7 @@ def check_bmz_model_compatibility(
                     return _result(True, reason_message)
                 
                 proc_id = preproc_info[key_to_find]
+                proc_kwargs = preproc_info.get("kwargs") or {}
                 if proc_id not in [
                     "zero_mean_unit_variance",
                     "fixed_zero_mean_unit_variance",
@@ -1578,9 +2179,9 @@ def check_bmz_model_compatibility(
 
                 # zero_mean_unit_variance / fixed_zero_mean_unit_variance -> zero_mean_unit_variance(mean,std)
                 if proc_id in ["fixed_zero_mean_unit_variance", "zero_mean_unit_variance"]:
-                    if "kwargs" in preproc_info and "mean" in preproc_info["kwargs"]:
-                        mean = preproc_info["kwargs"]["mean"]
-                        std = preproc_info["kwargs"]["std"]
+                    if "mean" in proc_kwargs:
+                        mean = proc_kwargs["mean"]
+                        std = proc_kwargs["std"]
                     elif "mean" in preproc_info:
                         mean = preproc_info["mean"]
                         std = preproc_info["std"]
@@ -1595,33 +2196,59 @@ def check_bmz_model_compatibility(
                     opts["DATA.NORMALIZATION.TYPE"] = "zero_mean_unit_variance"
                     opts["DATA.NORMALIZATION.ZERO_MEAN_UNIT_VAR.MEAN_VAL"] = mean
                     opts["DATA.NORMALIZATION.ZERO_MEAN_UNIT_VAR.STD_VAL"] = std
+                    normalized = True
 
                 # scale_linear ~ div (gain not handled, same as original)
                 elif proc_id == "scale_linear":
                     opts["DATA.NORMALIZATION.TYPE"] = "div"
+                    normalized = True
 
-                # scale_range -> scale_range (+ optional PERC_CLIP)
+                # scale_range -> scale_range between percentiles (no clipping)
                 elif proc_id == "scale_range":
                     opts["DATA.NORMALIZATION.TYPE"] = "scale_range"
-                    min_percentile = float(preproc_info["kwargs"].get("min_percentile", 0))
-                    max_percentile = float(preproc_info["kwargs"].get("max_percentile", 100))
-                    # Check if there is percentile clipping
-                    if min_percentile != 0 or max_percentile != 100:
-                        opts["DATA.NORMALIZATION.PERC_CLIP.ENABLE"] = True
-                        opts["DATA.NORMALIZATION.PERC_CLIP.LOWER_PERC"] = min_percentile
-                        opts["DATA.NORMALIZATION.PERC_CLIP.UPPER_PERC"] = max_percentile
+                    scale_range_perc = (
+                        float(proc_kwargs.get("min_percentile", 0) or 0),
+                        float(proc_kwargs.get("max_percentile", 100) or 100),
+                    )
+                    if scale_range_perc != (0, 100):
+                        opts["DATA.NORMALIZATION.SCALE_RANGE.LOWER_PERC"] = scale_range_perc[0]
+                        opts["DATA.NORMALIZATION.SCALE_RANGE.UPPER_PERC"] = scale_range_perc[1]
+                    normalized = True
+
                 elif proc_id == "clip":
-                    opts["DATA.NORMALIZATION.PERC_CLIP.ENABLE"] = True
-                    min_percentile = float(preproc_info["kwargs"].get("min_percentile", 0))
-                    max_percentile = float(preproc_info["kwargs"].get("max_percentile", 100))
-                    max_value = float(preproc_info["kwargs"].get("max_value", -1))
-                    min_value = float(preproc_info["kwargs"].get("min_value", -1))
-                    if min_percentile != 0 or max_percentile != 100:
-                        opts["DATA.NORMALIZATION.PERC_CLIP.LOWER_PERC"] = min_percentile
-                        opts["DATA.NORMALIZATION.PERC_CLIP.UPPER_PERC"] = max_percentile
-                    elif min_value != -1 or max_value != -1:
-                        opts["DATA.NORMALIZATION.PERC_CLIP.LOWER_VALUE"] = min_value
-                        opts["DATA.NORMALIZATION.PERC_CLIP.UPPER_VALUE"] = max_value
+                    min_percentile = proc_kwargs.get("min_percentile")
+                    max_percentile = proc_kwargs.get("max_percentile")
+                    min_value = proc_kwargs.get("min", proc_kwargs.get("min_value"))
+                    max_value = proc_kwargs.get("max", proc_kwargs.get("max_value"))
+                    if not normalized:
+                        opts["DATA.NORMALIZATION.PERC_CLIP.ENABLE"] = True
+                        opts["DATA.NORMALIZATION.PERC_CLIP.LOWER_PERC"] = float(min_percentile or 0)
+                        opts["DATA.NORMALIZATION.PERC_CLIP.UPPER_PERC"] = float(max_percentile or 100)
+                        if min_value is not None:
+                            opts["DATA.NORMALIZATION.PERC_CLIP.LOWER_VALUE"] = [float(min_value)]
+                        if max_value is not None:
+                            opts["DATA.NORMALIZATION.PERC_CLIP.UPPER_VALUE"] = [float(max_value)]
+                    elif (
+                        opts.get("DATA.NORMALIZATION.TYPE") == "scale_range"
+                        and min_percentile is None
+                        and max_percentile is None
+                        and min_value is not None
+                        and max_value is not None
+                        and float(min_value) == 0
+                        and float(max_value) == 1
+                    ):
+                        if scale_range_perc != (0, 100):
+                            opts["DATA.NORMALIZATION.PERC_CLIP.ENABLE"] = True
+                            opts["DATA.NORMALIZATION.PERC_CLIP.LOWER_PERC"] = scale_range_perc[0]
+                            opts["DATA.NORMALIZATION.PERC_CLIP.UPPER_PERC"] = scale_range_perc[1]
+                            opts["DATA.NORMALIZATION.SCALE_RANGE.LOWER_PERC"] = 0.0
+                            opts["DATA.NORMALIZATION.SCALE_RANGE.UPPER_PERC"] = 100.0
+                    else:
+                        reason_message = (
+                            f"[{specific_workflow}] A clip after the normalization is not supported (only a clip to "
+                            f"[0, 1] after 'scale_range'). Found: {preproc_info}\n"
+                        )
+                        return _result(True, reason_message)
 
     # --------- Post-processing in kwargs (unsupported) ---------
     if "postprocessing" in model_kwargs and model_kwargs["postprocessing"] is not None:
@@ -1633,11 +2260,20 @@ def check_bmz_model_compatibility(
     # --------- Dependency checks ---------
     if "dependencies" in weights and weights["dependencies"] is not None:
         try:
-            nickname = model_rdf.get("nickname") or model_rdf.get("alias")
+            # A raw RDF (e.g. the zoo CI passes the downloaded rdf.yaml) has no nickname/alias, only its id
+            nickname = (
+                model_rdf.get("nickname")
+                or model_rdf.get("alias")
+                or ((m.get("config") or {}).get("bioimageio") or {}).get("nickname")
+                or str(m.get("id") or "").split("/")[-1]
+            )
         except Exception:
             return _result(True, f"[{specific_workflow}] Couldn't extract model nickname from model description for dependency check.\n")
         try:
-            current_model = load_description(nickname)
+            # perform_io_checks=False: we only need the parsed RDF metadata to inspect the
+            # dependencies field, not to download/hash weights, sample and test files, which
+            # are otherwise fetched eagerly and can be hundreds of MBs per model.
+            current_model = _load_description(nickname, perform_io_checks=False)
         except Exception:
             return _result(True, f"[{specific_workflow}] Couldn't load model for dependency check.\n")
         
@@ -1921,12 +2557,26 @@ def can_import_env_deps(
             s = item.strip()
             low = s.lower()
 
-            if low.startswith("python="):
-                m = re.match(r"python\s*=\s*(\d+)\.(\d+)", low)
+            if low == "python" or re.match(r"python\s*(==|=|>=|<=|!=|>|<)", low):
+                m = re.match(r"python\s*(==|=|>=|<=|!=|>|<)?\s*(\d+)(?:\.(\d+))?", low)
                 if m:
-                    req_major, req_minor = int(m.group(1)), int(m.group(2))
-                    if (sys.version_info.major, sys.version_info.minor) != (req_major, req_minor):
-                        failures.append(f"python={req_major}.{req_minor}")
+                    op = m.group(1) or "=="
+                    if op == "=":
+                        op = "=="
+                    req_major = int(m.group(2))
+                    req_minor = int(m.group(3)) if m.group(3) is not None else 0
+                    cur = (sys.version_info.major, sys.version_info.minor)
+                    req = (req_major, req_minor)
+                    version_ok = {
+                        "==": cur == req,
+                        ">=": cur >= req,
+                        "<=": cur <= req,
+                        ">": cur > req,
+                        "<": cur < req,
+                        "!=": cur != req,
+                    }[op]
+                    if not version_ok:
+                        failures.append(f"python{op}{req_major}.{req_minor}")
 
             elif low == "pip":
                 continue

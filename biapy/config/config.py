@@ -5,13 +5,16 @@ This module defines the Config class, which encapsulates all configuration optio
 for BiaPy workflows using a YACS CfgNode. It provides default values and hierarchical
 organization for system, data, augmentation, model, loss, training, inference,
 post-processing, and logging parameters. Utility functions are included for updating
-dependent configuration variables after merging user-provided configs.
+dependent configuration variables after merging user-provided configs, and for cleaning a
+saved configuration so it can be loaded back into another job.
 """
 import os
+import functools
 from yacs.config import CfgNode as CN
 import copy
 from typing import (
     Dict,
+    Optional,
 )
 
 class Config:
@@ -176,6 +179,11 @@ class Config:
         #          Options are 'thick', 'inner', 'outer', 'subpixel', and 'dense'. The 'dense' option labels as contour
         #          every pixel that is not part of the foreground. Default: 'thick'
         #   - 'H', 'V' and 'Z' channels. Possible options:
+        #       - 'type': str, reference point of the displacements: 'centroid' or 'skeleton' (displacement in voxels to
+        #         the nearest skeleton voxel of the instance, as SKOOTS). 'skeleton' ignores 'norm' and 'act' and is only
+        #         supported with PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR. Default: 'centroid'
+        #       - 'scale': list of floats, only with 'skeleton'. Voxels per axis ((z,) y, x) matching a tanh output of 1.
+        #         Default: [12, 60, 60] in 3D, [60, 60] in 2D
         #       - 'norm': bool, specifies whether signed displacements are normalized to [-1, 1] (centroid = 0). Default: True
         #       - 'act': str, specifies the activation function used in the model's final layer when this channel is selected.
         #          These channels are signed, so the activation must allow negative values: 'linear' (unbounded) or 'tanh'
@@ -306,6 +314,7 @@ class Config:
         #   - "agglomeration" to oversegment predicted affinities and greedily merge fragments by
         #     affinity (requires 'PROBLEM.INSTANCE_SEG.DATA_CHANNELS' == ['A']). See
         #     'PROBLEM.INSTANCE_SEG.AGGLOMERATION' for its options.
+        #   - "skoots" for the SKOOTS target, only with PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ENABLE (see its SKOOTS options)
         _C.PROBLEM.INSTANCE_SEG.INSTANCE_CREATION_PROCESS = ""
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -433,17 +442,9 @@ class Config:
         # (TEST_DOUBLE_INFERENCE), else uses the training-set median. Default: 0.0.
         _C.PROBLEM.INSTANCE_SEG.CELLPOSE.DIAMETER = 0.0
         # Reference cell diameter (px) the flow model is trained at (30 'cyto', 17 'nuclei'). Both
-        # training and test rescale cells to this size. Default: 30.0.
+        # training and test rescale cells to this size; AUGMENTOR.ZOOM jitters around it (Cellpose uses
+        # ZOOM_RANGE (0.75, 1.25) with ZOOM_PROB 1.0). Default: 30.0.
         _C.PROBLEM.INSTANCE_SEG.CELLPOSE.DIAM_MEAN = 30.0
-        # Amount of random scale jitter applied on top of the per-image diameter rescale during training
-        # (data augmentation), mirroring Cellpose's 'scale_range'. Each training patch is scaled by a
-        # factor drawn as (1 - SCALE_RANGE/2) + SCALE_RANGE * U[0, 1), i.e. uniformly in
-        # [1 - SCALE_RANGE/2, 1 + SCALE_RANGE/2], and this factor multiplies the DIAM_MEAN / diameter
-        # normalization. Only applied when training with flow channels; validation/test use the plain
-        # diameter rescale with no jitter. 0.0 disables the jitter. Matches Cellpose's default for the
-        # rescale training path (cellpose/train.py: scale_range0 = 0.5 when rescale=True), giving the
-        # range [0.75, 1.25]. Default: 0.5.
-        _C.PROBLEM.INSTANCE_SEG.CELLPOSE.SCALE_RANGE = 0.5
         # When DIAMETER == 0, estimate each test image's diameter with a cheap first inference pass (on
         # one central patch) instead of the training-set median, then rescale the input for the real
         # pass. Ignored when DIAMETER > 0, for the by-chunks/Zarr path, and for 'torchvision' models.
@@ -454,7 +455,7 @@ class Config:
         # with the step count derived from the predicted distance field, then DBSCAN clustering of the
         # convergence points (a faithful port of Omnipose's compute_masks). Requires a predicted distance
         # channel ('Db' with val_type 'omnipose'). Omnipose is diameter-agnostic, so the Cellpose
-        # DIAMETER/DIAM_MEAN/SCALE_RANGE rescaling does not apply.
+        # DIAMETER/DIAM_MEAN rescaling does not apply.
         _C.PROBLEM.INSTANCE_SEG.OMNIPOSE = CN()
         # Foreground threshold on the predicted distance field ('Db'): pixels with distance above this
         # are traced (Omnipose's mask_threshold, applied via hysteresis at [MASK_THRESHOLD-1,
@@ -546,6 +547,224 @@ class Config:
         #     a connected-components
         #   * TODO: by looking at external neuron segmentation
         _C.PROBLEM.INSTANCE_SEG.SYNAPSES.REMOVE_CLOSE_POINTS_RADIUS_BY_MASK = False
+
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        # 2.2.6 Tracking (INSTANCE_SEG)
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        _C.PROBLEM.TRACKING = CN()
+        # Links the instances of a 2D or 3D time-lapse across frames (Tracking_Workflow). Needs PROBLEM.TYPE =
+        # "INSTANCE_SEG". 'DATA.TEST.PATH' is one sequence: a folder with one image per frame, in time order when sorted
+        # by name. The instances of each frame are created by the model ('MODEL.*'), unless 'PROBLEM.TRACKING.MASKS_PATH'
+        # gives them. The tracks are saved in 'PATHS.RESULT_DIR.TRACKING' in the Cell Tracking Challenge result format
+        # ('mask<t>.tif' + 'res_track.txt') and as GEFF ('tracks.geff').
+        _C.PROBLEM.TRACKING.ENABLE = False
+        # Pretrained model that links the instances (https://github.com/weigertlab/trackastra). Options:
+        #   * "trackastra_general_2d": 2D, trained on diverse live-cell data.
+        #   * "trackastra_ctc": 2D and 3D, trained on the Cell Tracking Challenge datasets.
+        _C.PROBLEM.TRACKING.LINKER_MODEL = "trackastra_general_2d"
+        # Folder with the instance masks of the frames (one per frame, same order and size as 'DATA.TEST.PATH'). If set,
+        # no model is used to create them and 'TRAIN.ENABLE' must be False.
+        _C.PROBLEM.TRACKING.MASKS_PATH = ""
+        # Whether a cell can be linked to two cells in the next frame (cell division).
+        _C.PROBLEM.TRACKING.ALLOW_DIVISIONS = True
+        # Ground truth tracks to evaluate the result, in Cell Tracking Challenge format (e.g. a '01_GT/TRA' folder): one
+        # mask per frame labelled with the track labels and a '.txt' file with the 'L B E P' rows. If set, the CTC DET
+        # and TRA metrics and the link and division precision, recall and F1 are computed.
+        _C.PROBLEM.TRACKING.GT_PATH = ""
+
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        # 2.2.7 Membrane repair (INSTANCE_SEG)
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        # Instance segmentation from an upstream membrane prediction: the model input is DERIVED_CHANNELS, computed from
+        # SOURCE_CHANNELS, and the targets/decoding are the regular PROBLEM.INSTANCE_SEG ones (DATA_CHANNELS, WATERSHED,
+        # AGGLOMERATION...). Uses Membrane2D/3DRepairDataGenerator, which adds the corruption augmentors below.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR = CN()
+        # Enables Membrane_Repair_Workflow (PROBLEM.TYPE must be 'INSTANCE_SEG').
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ENABLE = False
+        # Ordered list of the raw, on-disk input channels. Never fed to the model directly -- only
+        # used to compute DERIVED_CHANNELS (see below). Channels are resolved by name, not
+        # position, so any order/subset works, e.g. ["membrane"], ["raw"], ["membrane", "raw"] or
+        # ["raw", "membrane"] ("raw" required whenever 'meijering' is in DERIVED_CHANNELS;
+        # "membrane" required whenever 'skeleton_dt'/'hessian_blob' are). Any entry that is neither
+        # "membrane" nor "raw" (e.g. unsupervised per-slice GMM class maps, whose cluster-to-channel
+        # assignment is not stable across slices) is treated as a "class" channel, folded into the
+        # single 'class_union' derived channel below -- their names/count/order don't matter beyond
+        # that, since 'class_union' only takes their per-pixel union.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SOURCE_CHANNELS = ["membrane", "raw"]
+        # Ordered list of channels derived on the fly from SOURCE_CHANNELS -- the model's actual
+        # input; must be non-empty. Options:
+        #   - 'skeleton_dt': clamped Euclidean distance transform of the per-slice membrane skeleton.
+        #     Derived from 'membrane' (required in SOURCE_CHANNELS).
+        #   - 'hessian_blob': Hessian-eigenvalue-based "dense blob" response (mito/synapse/vesicle cue).
+        #     Derived from 'membrane' (required in SOURCE_CHANNELS).
+        #   - 'meijering': standardised multi-scale Meijering ridge filter. Derived from 'raw'
+        #     (required in SOURCE_CHANNELS).
+        #   - 'class_union': per-pixel union (max) of every SOURCE_CHANNELS entry that is not
+        #     'membrane'/'raw' (at least one such entry required in SOURCE_CHANNELS). Order-
+        #     invariant by construction -- use this instead of feeding per-class channels directly
+        #     whenever the class identity behind each channel isn't stable slice to slice.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.DERIVED_CHANNELS = ["skeleton_dt", "hessian_blob", "meijering"]
+        # Per-channel options for DERIVED_CHANNELS. Must be a list with a unique element: a dict of
+        # dicts, keyed by channel name. Possible options:
+        #   - 'skeleton_dt' channel. Possible options:
+        #       - 'clamp_px': int, clamp distance (in canonical pixels) applied to the DT. Default: 10
+        #       - 'per_slice': bool, whether to skeletonize/derive the DT per z-slice (2D skeleton in a
+        #         3D stack) rather than on the full 3D volume. Default: True
+        #   - 'hessian_blob' channel. Possible options:
+        #       - 'sigma_range': list of 2 floats, [min, max] Gaussian scales probed for the Hessian.
+        #         Default: [1.0, 3.0]
+        #   - 'meijering' channel. Possible options:
+        #       - 'sigma_range': list of 2 floats, [min, max] Gaussian scales probed for the ridge
+        #         filter. Default: [1.0, 4.0]
+        #       - 'standardize': bool, whether to z-score/percentile-normalize the response for
+        #         cross-dataset comparability. Default: True
+        #   - 'class_union' channel. Possible options:
+        #       - 'threshold': float, threshold applied to each class map before taking the union.
+        #         Default: 0.5
+        #   - identity-passthrough channels (any name matching a SOURCE_CHANNELS entry): no options.
+        # For example:
+        #  DERIVED_CHANNELS = ['skeleton_dt', 'hessian_blob']
+        #  DERIVED_CHANNELS_EXTRA_OPTS = [{'skeleton_dt': {'clamp_px': 8}, 'hessian_blob': {'sigma_range': [1.0, 2.5]}}]
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.DERIVED_CHANNELS_EXTRA_OPTS = [{}]
+        # Subset of DERIVED_CHANNELS naming an "exchangeable" group of identity-passthrough class
+        # channels whose channel-to-semantic mapping isn't stable slice to slice (e.g. per-slice
+        # GMM cluster ids). When non-empty, this is forwarded to MODEL.STUNET.CLASS_SET_CHANNEL_IDXS
+        # (translated from names to DERIVED_CHANNELS positions) so the model routes this group
+        # through a permutation-invariant encoder instead of its regular first layer -- see
+        # MODEL.STUNET.CLASS_SET_CHANNEL_IDXS's docstring. Only meaningful with MODEL.ARCHITECTURE
+        # == 'stunet' and MODEL.STUNET.VARIANT == 'custom'. Left empty (default), this is a no-op.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.CLASS_SET_CHANNELS = []
+        # Output width and pooling of the CLASS_SET_CHANNELS group's pooled encoding -- forwarded to
+        # MODEL.STUNET.CLASS_SET_OUT_CHANNELS / CLASS_SET_POOLING. Only used when CLASS_SET_CHANNELS
+        # is non-empty.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.CLASS_SET_ENCODER = CN()
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.CLASS_SET_ENCODER.OUT_CHANNELS = 8
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.CLASS_SET_ENCODER.POOLING = 'max'
+        # 'skoots' INSTANCE_CREATION_PROCESS only (SKOOTS target 'F', 'P', 'H', 'V'(, 'Z'), LOSS.TYPE ['SKOOTS'])
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SKOOTS = CN()
+        # Foreground ('F') threshold
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SKOOTS.FG_TH = 0.5
+        # Skeleton ('P') threshold; its connected components are the instances
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SKOOTS.SKELETON_TH = 0.8
+        # Times each voxel is moved by the predicted offsets
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SKOOTS.N_STEPS = 2
+
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        # 2.2.8 Membrane repair corruption augmentors
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        # These synthesize the upstream pipeline's failure modes directly on the membrane source
+        # channel, so the network learns the repair operation from corrupted -> clean pairs.
+        # Applied after the geometric warps, before the derived channels are computed.
+        # PROB is a per-z-slice probability, independently rolled for every slice (2D: probability of
+        # augmenting the whole image), not a single roll for the whole sample.
+        #
+        # Blacks out random bands across the membrane channel (merge error). LENGTH_RANGE: fraction
+        # (0-1) of border-to-border extent (1.0 = full). THICKNESS_RANGE: pixels. N_LINES: bands
+        # per slice.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.GAP_AUG = CN()
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.GAP_AUG.ENABLE = False
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.GAP_AUG.PROB = 0.5
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.GAP_AUG.LENGTH_RANGE = (0.3, 1.0)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.GAP_AUG.THICKNESS_RANGE = (4, 9)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.GAP_AUG.N_LINES = (1, 3)
+        # Probability, per painted slice, of also fading the raw membrane or covering it with a dark blob under the gap
+        # (so the raw ridge response agrees with the missing membrane), and its strength (0-1). Needs 'raw'.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.GAP_AUG.RAW_PROB = 0.0
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.GAP_AUG.RAW_STRENGTH_RANGE = (0.5, 1.0)
+        # Inverse of GAP_AUG: paints bands instead of erasing (split error). Same options.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.BRIDGE_AUG = CN()
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.BRIDGE_AUG.ENABLE = False
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.BRIDGE_AUG.PROB = 0.3
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.BRIDGE_AUG.LENGTH_RANGE = (0.3, 1.0)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.BRIDGE_AUG.THICKNESS_RANGE = (4, 9)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.BRIDGE_AUG.N_LINES = (1, 3)
+        # Probability, per painted slice, of also darkening the raw image under the bridge, and its strength (0-1)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.BRIDGE_AUG.RAW_PROB = 0.0
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.BRIDGE_AUG.RAW_STRENGTH_RANGE = (0.2, 0.5)
+        # Heavy acquisition artifact. With probability BAND_PROB: a border-to-border band
+        # (BAND_THICKNESS_RANGE px) -- membrane channel set to 1 inside it, every other channel
+        # blacked out; rest of the image untouched. Otherwise: BLOB_N_RANGE ink-blot blobs
+        # (BLOB_SIZE_RANGE radius, fraction of min(h, w)) blacked out in every channel.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ARTIFACT_AUG = CN()
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ARTIFACT_AUG.ENABLE = False
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ARTIFACT_AUG.PROB = 0.1
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ARTIFACT_AUG.BAND_PROB = 0.5
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ARTIFACT_AUG.BAND_THICKNESS_RANGE = (50, 70)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ARTIFACT_AUG.BLOB_SIZE_RANGE = (0.1, 0.3)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ARTIFACT_AUG.BLOB_N_RANGE = (1, 3)
+        # Applies a small random dilation/erosion/spur injection to the membrane channel before the
+        # derived channels are computed, so the model doesn't over-trust exact skeleton geometry.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SKELETON_PERTURB_AUG = CN()
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SKELETON_PERTURB_AUG.ENABLE = False
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SKELETON_PERTURB_AUG.PROB = 0.3
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SKELETON_PERTURB_AUG.RADIUS_RANGE = (1, 1)
+        # Zeroes z-slices of each raw source channel (SOURCE_CHANNELS, e.g. membrane or raw)
+        # independently with probability PROB (see 'slice_dropout' in
+        # biapy/data/generators/membrane_augmentors.py).
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SLICE_DROPOUT_AUG = CN()
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SLICE_DROPOUT_AUG.ENABLE = False
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SLICE_DROPOUT_AUG.PROB = 0.3
+        # Fake mitochondria membranes inside instances (predicted as neuron membranes by the upstream model) that trace
+        # the real ridge rings of 'raw'; targets are unchanged. Mito-like objects (areas enclosed by the ridge response
+        # inside one instance, detected at THRESHOLDS with ring gaps up to GAP px bridged, equivalent radius in
+        # RADIUS_RANGE and darker than the rest of the instance by DARKER, raw in [0, 1]) are linked across slices; with probability PROB per sample, N_RANGE of them get the ridge
+        # pixels around their outline painted over Z_RANGE consecutive slices. Needs 'raw' in SOURCE_CHANNELS.
+        # See 'internal_membranes' in biapy/data/generators/membrane_augmentors.py.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.INTERNAL_MEMBRANE_AUG = CN()
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.INTERNAL_MEMBRANE_AUG.ENABLE = False
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.INTERNAL_MEMBRANE_AUG.PROB = 0.5
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.INTERNAL_MEMBRANE_AUG.N_RANGE = (20, 40)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.INTERNAL_MEMBRANE_AUG.THRESHOLDS = (0.5, 0.55, 0.6, 0.65, 0.7)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.INTERNAL_MEMBRANE_AUG.GAP = 10
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.INTERNAL_MEMBRANE_AUG.RADIUS_RANGE = (4, 50)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.INTERNAL_MEMBRANE_AUG.DARKER = 0.05
+        # Painted slices per object, outline thickness (px) and fraction of the outline kept (an angular sector is left
+        # out, the same in all slices)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.INTERNAL_MEMBRANE_AUG.Z_RANGE = (3, 8)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.INTERNAL_MEMBRANE_AUG.THICKNESS_RANGE = (2, 4)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.INTERNAL_MEMBRANE_AUG.KEEP_RANGE = (0.5, 1.0)
+        # Fake membranes inside instances where the raw image looks like a membrane (e.g. organelles); targets are
+        # unchanged. With probability PROB per sample, N_RANGE random 3D boxes: the Meijering response of 'raw' is
+        # smoothed along z (Z_SIGMA slices, also used by INTERNAL_MEMBRANE_AUG), thresholded (THRESHOLD_RANGE) inside
+        # instances, and its 3D components of at least MIN_AREA pixels per slice (on average) spanning Z_RANGE slices
+        # are painted as lines of THICKNESS_RANGE pixels. Needs 'raw' in SOURCE_CHANNELS.
+        # See 'ridge_membranes' in biapy/data/generators/membrane_augmentors.py.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.RIDGE_MEMBRANE_AUG = CN()
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.RIDGE_MEMBRANE_AUG.ENABLE = False
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.RIDGE_MEMBRANE_AUG.PROB = 0.3
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.RIDGE_MEMBRANE_AUG.N_RANGE = (6, 12)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.RIDGE_MEMBRANE_AUG.BOX_Z_RANGE = (8, 24)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.RIDGE_MEMBRANE_AUG.BOX_XY_RANGE = (48, 160)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.RIDGE_MEMBRANE_AUG.THRESHOLD_RANGE = (0.45, 0.6)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.RIDGE_MEMBRANE_AUG.Z_RANGE = (3, 8)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.RIDGE_MEMBRANE_AUG.THICKNESS_RANGE = (1, 3)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.RIDGE_MEMBRANE_AUG.Z_SIGMA = 1.0
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.RIDGE_MEMBRANE_AUG.MIN_AREA = 20
+        # Membrane "dust" around the membranes (porous clouds bleeding off them, specks and small rings), as the upstream
+        # model predicts in ambiguous areas; targets are unchanged. On each z-slice with probability PROB, N_REGIONS
+        # regions (Gaussian envelopes of RADIUS_RANGE px) are centred on membrane pixels, and a pixel at distance d
+        # from the membrane is painted with probability density * exp(-d / decay) (DENSITY_RANGE, DECAY_RANGE px),
+        # thresholding smoothed noise (CLOUD_SIGMA_RANGE px). Specks (SPECK_SIGMA_RANGE px) and rings reach twice
+        # as far, with SPECK_DENSITY/RING_DENSITY times that probability (0 disables them).
+        # See 'membrane_dust' in biapy/data/generators/membrane_augmentors.py.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG = CN()
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.ENABLE = False
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.PROB = 0.5
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.N_REGIONS = (2, 6)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.RADIUS_RANGE = (15, 50)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.DENSITY_RANGE = (0.3, 0.8)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.DECAY_RANGE = (2, 8)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.CLOUD_SIGMA_RANGE = (1.5, 3.0)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.SPECK_SIGMA_RANGE = (0.7, 1.2)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.SPECK_DENSITY = 0.3
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.RING_DENSITY = 0.3
+        # Z-coherent dust (3D only): z-extent (Gaussian sigma, slices) of each region and z-smoothing of the noise.
+        # With Z_RADIUS_RANGE above 0, PROB and N_REGIONS apply per volume instead of per slice. (0, 0): per-slice dust.
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.Z_RADIUS_RANGE = (0, 0)
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.NOISE_Z_SIGMA_RANGE = (1.0, 3.0)
+        # Probability, per augmented slice (z-coherent mode: volume), of also darkening the raw image under the dust
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.RAW_PROB = 0.0
+        _C.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.MEMBRANE_DUST_AUG.RAW_STRENGTH_RANGE = (0.2, 0.5)
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # 2.3 Detection problem specification
@@ -644,151 +863,21 @@ class Config:
         _C.PROBLEM.IMAGE_TO_IMAGE.OUTPUT_CHANNELS = 1
         # To use a custom data loader to load a random image from each image sample folder. The data needs to be structured
         # in an special way, that is, instead of having images in the training/val folder a folder for each sample is expected,
-        # where in each of those different versions of the same data sample will be placed. Visit the following tutorial
-        # for a real use case and a more detailed description:
+        # where in each of those different versions of the same data sample will be placed. The validation data can't be
+        # extracted from the training data, so 'DATA.VAL.FROM_TRAIN' must be False and 'DATA.VAL.PATH' and
+        # 'DATA.VAL.GT_PATH' set. Visit the following tutorial for a real use case and a more detailed description:
         #   - https://biapy.readthedocs.io/en/latest/tutorials/image-to-image/lightmycells.html
         _C.PROBLEM.IMAGE_TO_IMAGE.MULTIPLE_RAW_ONE_TARGET_LOADER = False
+        # Draw training samples balanced across groups (e.g. studies) read from the raw file names
+        _C.PROBLEM.IMAGE_TO_IMAGE.BALANCE_GROUPS = CN()
+        _C.PROBLEM.IMAGE_TO_IMAGE.BALANCE_GROUPS.ENABLE = False
+        # Regex applied to each raw file name; its first capture group is the group id
+        _C.PROBLEM.IMAGE_TO_IMAGE.BALANCE_GROUPS.REGEX = r"^(Study_\d+)_"
+        # P(group) is proportional to (its number of images)**ALPHA: 1 keeps the data distribution, 0 weighs all groups equally
+        _C.PROBLEM.IMAGE_TO_IMAGE.BALANCE_GROUPS.ALPHA = 0.5
         # Activation function to be applied to the output channels of the model. It can be a string or a list of strings if
         # different activation functions are desired for different channels. Leave empty to use linear activation.
         _C.PROBLEM.IMAGE_TO_IMAGE.OUTPUT_CHANNEL_ACT = []
-
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # 2.6.1 Membrane repair sub-problem (IMAGE_TO_IMAGE)
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # Trains a dataset-agnostic network that repairs membrane-segmentation errors (gaps and
-        # spurious fragments) coming out of an upstream foundation-model + GMM pipeline. Model input
-        # is EXCLUSIVELY DERIVED_CHANNELS, computed from SOURCE_CHANNELS (never fed to the model
-        # directly). Output is affinities learned from GT instance labels. Uses a dedicated data
-        # generator (Membrane2DRepairDataGenerator/Membrane3DRepairDataGenerator) instead of the
-        # shared instance-seg/Cellpose/N2V generator.
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR = CN()
-        # Master switch. When True, PROBLEM.TYPE == "IMAGE_TO_IMAGE" is routed through the dedicated
-        # membrane-repair data generator and Membrane_Repair_Workflow instead of the regular
-        # IMAGE_TO_IMAGE_Workflow path.
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ENABLE = False
-        # Ordered list of the raw, on-disk input channels. Never fed to the model directly -- only
-        # used to compute DERIVED_CHANNELS (see below). Channels are resolved by name, not
-        # position, so any order/subset works, e.g. ["membrane"], ["raw"], ["membrane", "raw"] or
-        # ["raw", "membrane"] ("raw" required whenever 'meijering' is in DERIVED_CHANNELS;
-        # "membrane" required whenever 'skeleton_dt'/'hessian_blob' are).
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.SOURCE_CHANNELS = ["membrane", "raw"]
-        # Ordered list of channels derived on the fly from SOURCE_CHANNELS -- the model's actual
-        # input; must be non-empty. Options:
-        #   - 'skeleton_dt': clamped Euclidean distance transform of the per-slice membrane skeleton.
-        #     Derived from 'membrane' (required in SOURCE_CHANNELS).
-        #   - 'hessian_blob': Hessian-eigenvalue-based "dense blob" response (mito/synapse/vesicle cue).
-        #     Derived from 'membrane' (required in SOURCE_CHANNELS).
-        #   - 'meijering': standardised multi-scale Meijering ridge filter. Derived from 'raw'
-        #     (required in SOURCE_CHANNELS).
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.DERIVED_CHANNELS = ["skeleton_dt", "hessian_blob", "meijering"]
-        # Per-channel options for DERIVED_CHANNELS. Must be a list with a unique element: a dict of
-        # dicts, keyed by channel name. Possible options:
-        #   - 'skeleton_dt' channel. Possible options:
-        #       - 'clamp_px': int, clamp distance (in canonical pixels) applied to the DT. Default: 10
-        #       - 'per_slice': bool, whether to skeletonize/derive the DT per z-slice (2D skeleton in a
-        #         3D stack) rather than on the full 3D volume. Default: True
-        #   - 'hessian_blob' channel. Possible options:
-        #       - 'sigma_range': list of 2 floats, [min, max] Gaussian scales probed for the Hessian.
-        #         Default: [1.0, 3.0]
-        #   - 'meijering' channel. Possible options:
-        #       - 'sigma_range': list of 2 floats, [min, max] Gaussian scales probed for the ridge
-        #         filter. Default: [1.0, 4.0]
-        #       - 'standardize': bool, whether to z-score/percentile-normalize the response for
-        #         cross-dataset comparability. Default: True
-        # For example:
-        #  DERIVED_CHANNELS = ['skeleton_dt', 'hessian_blob']
-        #  DERIVED_CHANNELS_EXTRA_OPTS = [{'skeleton_dt': {'clamp_px': 8}, 'hessian_blob': {'sigma_range': [1.0, 2.5]}}]
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.DERIVED_CHANNELS_EXTRA_OPTS = [{}]
-
-        # Y-side: GT target channels, generated offline from the raw GT instance-label folder via the
-        # same 'labels_into_channels' machinery INSTANCE_SEG uses (see PROBLEM.INSTANCE_SEG.DATA_CHANNELS
-        # for the full list of channel letters), then regenerated online after each augmentation warp so
-        # directional channels never get corrupted by interpolation. Must include 'I' (the virtual raw
-        # instance-label channel), the regeneration source that is dropped before the batch reaches the
-        # model -- exactly as INSTANCE_SEG does for its own directional channels. 'A' (affinities) is the
-        # actual training target.
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.DATA_CHANNELS = ["A", "I"]
-        # Same shape/semantics as PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS's 'A' entry:
-        # 'z_affinities'/'y_affinities'/'x_affinities' (paired-by-index neighbour offset lists) and
-        # 'widen_borders'. E.g. [{'A': {'z_affinities': [1], 'y_affinities': [1], 'x_affinities': [1]}}]
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.DATA_CHANNELS_EXTRA_OPTS = [{}]
-
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # 2.6.2 Membrane repair test-time post-processing (affinities -> instances)
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.POSTPROCESS = CN()
-        # How to turn predicted affinities into instance labels at test time. Options:
-        #   - 'watershed': single marker-controlled watershed over the min of the first (z,y,x)
-        #     affinity triple (see watershed_by_channels's 'A'-only branch), Otsu-thresholded.
-        #   - 'agglomeration': oversegment into small fragments, then merge fragment pairs by a
-        #     quantile (MERGE_QUANTILE) of their affinity histogram until MERGE_TH is reached, using
-        #     only the first (z,y,x) short-range affinity triple (matches waterz -- see
-        #     biapy/data/post_processing/affinity_agglomeration.py).
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.POSTPROCESS.METHOD = "agglomeration"
-        # 'agglomeration' only: seed threshold for the initial oversegmented fragments (high, so
-        # fragments never straddle a real instance boundary).
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.POSTPROCESS.FRAGMENT_SEED_TH = 0.9
-        # 'agglomeration' only: growth-mask threshold for those fragments (low, so they cover all
-        # foreground with no gaps).
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.POSTPROCESS.FRAGMENT_GROWTH_TH = 0.1
-        # 'agglomeration' only: two fragments merge while their MERGE_QUANTILE-th percentile
-        # affinity (short-range triple only, see METHOD above) is >= this value.
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.POSTPROCESS.MERGE_TH = 0.5
-        # 'agglomeration' only: percentile (0-100) of each fragment pair's affinity histogram used
-        # as its merge score. 50 = median.
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.POSTPROCESS.MERGE_QUANTILE = 50.0
-        # 'agglomeration' only: minimum supporting voxel-pairs an edge needs before it can trigger a
-        # merge. 1 effectively disables this.
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.POSTPROCESS.MIN_EDGE_VOXELS = 5
-
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # 2.6.3 Membrane repair corruption augmentors
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # These synthesize the upstream pipeline's failure modes directly on the membrane source
-        # channel, so the network learns the repair operation from corrupted -> clean pairs.
-        # Applied after the geometric warps, before the derived channels are computed.
-        # PROB is a per-z-slice probability, independently rolled for every slice (2D: probability of
-        # augmenting the whole image), not a single roll for the whole sample.
-        #
-        # Blacks out random bands across the membrane channel (merge error). LENGTH_RANGE: fraction
-        # (0-1) of border-to-border extent (1.0 = full). THICKNESS_RANGE: pixels. N_LINES: bands
-        # per slice.
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.GAP_AUG = CN()
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.GAP_AUG.ENABLE = False
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.GAP_AUG.PROB = 0.5
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.GAP_AUG.LENGTH_RANGE = (0.3, 1.0)
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.GAP_AUG.THICKNESS_RANGE = (4, 9)
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.GAP_AUG.N_LINES = (1, 3)
-        # Inverse of GAP_AUG: paints bands instead of erasing (split error). Same options.
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.BRIDGE_AUG = CN()
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.BRIDGE_AUG.ENABLE = False
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.BRIDGE_AUG.PROB = 0.3
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.BRIDGE_AUG.LENGTH_RANGE = (0.3, 1.0)
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.BRIDGE_AUG.THICKNESS_RANGE = (4, 9)
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.BRIDGE_AUG.N_LINES = (1, 3)
-        # Heavy acquisition artifact. With probability BAND_PROB: a border-to-border band
-        # (BAND_THICKNESS_RANGE px) -- membrane channel set to 1 inside it, every other channel
-        # blacked out; rest of the image untouched. Otherwise: BLOB_N_RANGE ink-blot blobs
-        # (BLOB_SIZE_RANGE radius, fraction of min(h, w)) blacked out in every channel.
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ARTIFACT_AUG = CN()
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ARTIFACT_AUG.ENABLE = False
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ARTIFACT_AUG.PROB = 0.1
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ARTIFACT_AUG.BAND_PROB = 0.5
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ARTIFACT_AUG.BAND_THICKNESS_RANGE = (50, 70)
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ARTIFACT_AUG.BLOB_SIZE_RANGE = (0.1, 0.3)
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ARTIFACT_AUG.BLOB_N_RANGE = (1, 3)
-        # Applies a small random dilation/erosion/spur injection to the membrane channel before the
-        # derived channels are computed, so the model doesn't over-trust exact skeleton geometry.
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.SKELETON_PERTURB_AUG = CN()
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.SKELETON_PERTURB_AUG.ENABLE = False
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.SKELETON_PERTURB_AUG.PROB = 0.3
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.SKELETON_PERTURB_AUG.RADIUS_RANGE = (1, 2)
-        # Zeroes z-slices of each raw source channel (SOURCE_CHANNELS, e.g. membrane or raw)
-        # independently with probability PROB (see 'slice_dropout' in
-        # biapy/data/generators/membrane_augmentors.py).
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.SLICE_DROPOUT_AUG = CN()
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.SLICE_DROPOUT_AUG.ENABLE = False
-        _C.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.SLICE_DROPOUT_AUG.PROB = 0.3
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # 3. Dataset
@@ -817,16 +906,6 @@ class Config:
         _C.DATA.SAVE_FILTERED_IMAGES_NUM = 3
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # 3.0.1 Per-file resolution normalization (mixing datasets of different physical resolution)
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        _C.DATA.RESOLUTION_NORM = CN()
-        # Rescales each patch in-plane (Y,X) to TARGET_RESOLUTION, using a per-file resolution read
-        # from "resolution.json" in the parent of DATA.TRAIN.PATH/DATA.VAL.PATH.
-        _C.DATA.RESOLUTION_NORM.ENABLE = False
-        # Target (z,y,x) resolution; only y,x are used. Must be positive when ENABLE is True.
-        _C.DATA.RESOLUTION_NORM.TARGET_RESOLUTION = (-1.0, -1.0, -1.0)
-
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # 3.1 Normalization options for the data
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         _C.DATA.NORMALIZATION = CN()
@@ -840,6 +919,11 @@ class Config:
         # 'DATA.NORMALIZATION.PERC_CLIP.LOWER_PERC' and 'DATA.NORMALIZATION.PERC_CLIP.UPPER_PERC' 
         _C.DATA.NORMALIZATION.PERC_CLIP.LOWER_VALUE = [-1.0]
         _C.DATA.NORMALIZATION.PERC_CLIP.UPPER_VALUE = [-1.0]
+        # Percentiles (per image and channel) that 'scale_range' maps to 0 and 1, without clipping (as BMZ's
+        # 'scale_range' and Cellpose do). 0 and 100 = min/max. Only for 'DATA.NORMALIZATION.TYPE' = 'scale_range'.
+        _C.DATA.NORMALIZATION.SCALE_RANGE = CN()
+        _C.DATA.NORMALIZATION.SCALE_RANGE.LOWER_PERC = 0.0
+        _C.DATA.NORMALIZATION.SCALE_RANGE.UPPER_PERC = 100.0
         # Normalization type to use. Possible options:
         #   'div' to divide values from 0/255 (or 0/65535 if uint16) in [0,1] range
         #   'scale_range' same as 'div' but scaling the range to [0-max] and then dividing by the maximum value of the data
@@ -851,24 +935,40 @@ class Config:
         _C.DATA.NORMALIZATION.ZERO_MEAN_UNIT_VAR.MEAN_VAL = [-1.0]
         _C.DATA.NORMALIZATION.ZERO_MEAN_UNIT_VAR.STD_VAL = [-1.0]
 
-        # Target/GT-specific normalization (image-to-image style targets only). Off by default = fully
-        # retrocompatible (target normalized like the input, as before). When enabled, the target is
-        # normalized with its own FIXED type/mean/std/clip below, and predictions are un-normalized with
-        # those same fixed values at test time instead of the input's - needed because the input's stats
-        # are computable at test time (the input always exists) but the target's are not.
+        # Target-specific normalization (image-to-image only). Stats are computed per image unless fixed values are
+        # given; only fixed stats let predictions be un-normalized at test time.
         _C.DATA.NORMALIZATION.TARGET = CN()
         _C.DATA.NORMALIZATION.TARGET.ENABLE = False
-        # '' reuses 'DATA.NORMALIZATION.TYPE'. Only 'zero_mean_unit_variance' is supported here.
+        # 'zero_mean_unit_variance', 'scale_range' or 'div'. '' reuses 'DATA.NORMALIZATION.TYPE'.
         _C.DATA.NORMALIZATION.TARGET.TYPE = ""
         _C.DATA.NORMALIZATION.TARGET.PERC_CLIP = CN()
         _C.DATA.NORMALIZATION.TARGET.PERC_CLIP.ENABLE = False
-        # Fixed clip values only (no percentiles - those would need the target image at test time).
+        # Percentiles (per image) or fixed values, not both.
+        _C.DATA.NORMALIZATION.TARGET.PERC_CLIP.LOWER_PERC = -1.0
+        _C.DATA.NORMALIZATION.TARGET.PERC_CLIP.UPPER_PERC = -1.0
         _C.DATA.NORMALIZATION.TARGET.PERC_CLIP.LOWER_VALUE = [-1.0]
         _C.DATA.NORMALIZATION.TARGET.PERC_CLIP.UPPER_VALUE = [-1.0]
         _C.DATA.NORMALIZATION.TARGET.ZERO_MEAN_UNIT_VAR = CN()
-        # Required (not -1) when 'DATA.NORMALIZATION.TARGET.ENABLE' is True.
+        # -1 computes them per image.
         _C.DATA.NORMALIZATION.TARGET.ZERO_MEAN_UNIT_VAR.MEAN_VAL = [-1.0]
         _C.DATA.NORMALIZATION.TARGET.ZERO_MEAN_UNIT_VAR.STD_VAL = [-1.0]
+
+        # OME-Zarr (OME-NGFF, https://ngff.openmicroscopy.org) images. BiaPy reads any Zarr, and writes all the Zarr
+        # files it creates (e.g. the predictions made by chunks) as OME-Zarr images, with the axes ordered as the
+        # standard requires (time, channel and then z, y, x) and the voxel size of the image they come from.
+        _C.DATA.OME_ZARR = CN()
+        # The axes and voxel size of OME-Zarr images are taken from their metadata, so 'DATA.*.INPUT_IMG_AXES_ORDER',
+        # 'DATA.*.INPUT_MASK_AXES_ORDER' and 'DATA.*.RESOLUTION' are not used for them (a summary of what is used is
+        # printed when they are loaded). Set this to True to use those variables instead, e.g. if the metadata is wrong.
+        _C.DATA.OME_ZARR.IGNORE_METADATA = False
+        # OME-Zarr version of the Zarr files written: 0.5 (Zarr format 3) or 0.4 (Zarr format 2, for viewers that do
+        # not read the newer one yet).
+        _C.DATA.OME_ZARR.VERSION = 0.5
+        # Number of resolution levels of the OME-Zarr images written, so viewers can show large images quickly. 1 writes
+        # only the full resolution. Each level is half the size of the previous one in y and x, and in z too once the
+        # voxels are about isotropic (e.g. a voxel of 40x4x4 nm is reduced in z from 40x32x32 on). Floating point data
+        # is averaged and the rest (e.g. labels) subsampled. They are created once the image is complete.
+        _C.DATA.OME_ZARR.PYRAMID_LEVELS = 1
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # 3.2 Training data options
@@ -883,7 +983,8 @@ class Config:
         # and 'DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA_GT_PATH' to determine the tag to find within the Zarr
         _C.DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA = False
         # Paths to the raw and gt within the Zarr file. Only used when 'DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA' is True.
-        # E.g. 'volumes.raw' for raw and 'volumes.labels.neuron_ids' for GT path.
+        # E.g. 'volumes.raw' for raw and 'volumes.labels.neuron_ids' for GT path. In an OME-Zarr image the raw path can
+        # be left empty (the image itself) and the GT path is that of its label image, e.g. 'labels.nuclei'.
         _C.DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH = ""
         _C.DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA_GT_PATH = ""
         # For synapse detection. The information must be stored as CREMI dataset (https://cremi.org/data/)
@@ -906,16 +1007,46 @@ class Config:
         _C.DATA.TRAIN.DETECTION_MASK_DIR = os.path.join("user_data", "train", "y_detection_masks")
         # Path to load/save SSL target prepared.
         _C.DATA.TRAIN.SSL_SOURCE_DIR = os.path.join("user_data", "train", "x_ssl_source")
-        # Extract random patches during data augmentation (DA)
-        _C.DATA.TRAIN.EXTRACT_RANDOM_PATCH = False
-        # Create a probability map so the patches extracted will have a high probability of having an object in the middle
-        # of it. Useful to avoid extracting patches which no foreground class information. Use it only when
-        # 'PROBLEM.TYPE' is 'SEMANTIC_SEG', 'INSTANCE_SEG' or 'DETECTION'
-        _C.DATA.TRAIN.PROBABILITY_MAP = False  # Used when _C.DATA.TRAIN.EXTRACT_RANDOM_PATCH=True
+        # How the training patches (of DATA.PATCH_SIZE) are taken from the images. Options:
+        #   * "tiles": each image is cut beforehand into patches (with DATA.TRAIN.OVERLAP and DATA.TRAIN.PADDING) and every
+        #     patch is used once per epoch. Covers all the data every epoch, always with the same patches; large images
+        #     weigh more (more patches).
+        #   * "random": one patch at a random place of each image each time it is used (DATA.TRAIN.REPLICATE times per
+        #     epoch). Every image weighs the same and the patches change every epoch, but small or scarce structures may be
+        #     missed. Their centres can be weighted with a probability map (DATA.TRAIN.PROBABILITY_MAP).
+        #   * "foreground_oversampling": as "random", but a share of the patches of each batch is centred on the foreground,
+        #     on a class chosen at random among the classes of the image (so rare classes appear as often as common ones),
+        #     as nnU-Net does (see DATA.TRAIN.FOREGROUND_OVERSAMPLING). Only for 'SEMANTIC_SEG', 'INSTANCE_SEG' and
+        #     'DETECTION'.
+        _C.DATA.TRAIN.PATCH_SAMPLING = "tiles"
+        # "random" patch sampling: weight the patch centres with a probability map, so most patches have foreground in
+        # their middle: all the foreground voxels together get W_FOREGROUND of the probability and the background ones
+        # W_BACKGROUND. The classes are not told apart. Only for 'SEMANTIC_SEG', 'INSTANCE_SEG' and 'DETECTION'. The maps
+        # are stored next to the targets, in "<DATA.TRAIN.GT_PATH>_prob_maps".
+        _C.DATA.TRAIN.PROBABILITY_MAP = False
         _C.DATA.TRAIN.W_FOREGROUND = 0.94  # Used when _C.DATA.TRAIN.PROBABILITY_MAP=True
         _C.DATA.TRAIN.W_BACKGROUND = 0.06  # Used when _C.DATA.TRAIN.PROBABILITY_MAP=True
-        # Extra train data generation: number of times to duplicate the train data. Useful when
-        # _C.DATA.TRAIN.EXTRACT_RANDOM_PATCH=True is made, as more original train data can be cover on each epoch
+        # "foreground_oversampling" patch sampling.
+        _C.DATA.TRAIN.FOREGROUND_OVERSAMPLING = CN()
+        # Share of the patches centred on the foreground (nnU-Net: 0.33).
+        _C.DATA.TRAIN.FOREGROUND_OVERSAMPLING.PERCENT = 0.33
+        # True: in every batch the last "batch size - round(batch size * (1 - PERCENT))" patches are centred on the
+        # foreground, as nnU-Net (e.g. 1 of 2, 4 of 12). False: each patch is centred on it with probability PERCENT.
+        _C.DATA.TRAIN.FOREGROUND_OVERSAMPLING.PER_BATCH = True
+        # The voxels of each class are found once per image (and stored in the job's results folder) as a regular grid
+        # covering the class evenly with about this many points at most, plus one voxel of every object (connected
+        # component, or instance) so none is missed however small. Patches are centred anywhere in the grid cell of a
+        # point, so they don't repeat.
+        _C.DATA.TRAIN.FOREGROUND_OVERSAMPLING.MAX_LOCATIONS_PER_CLASS = 10000
+        # The patch is shifted at random so the chosen voxel lands up to this fraction of the patch size away from its
+        # middle (it always stays inside the patch). Avoids the network learning that the foreground is in the middle.
+        _C.DATA.TRAIN.FOREGROUND_OVERSAMPLING.CENTER_JITTER = 0.25
+        # Choose an object (connected component, or instance in 'INSTANCE_SEG') of the class first, then a voxel of it,
+        # so small objects are as likely as large ones. Otherwise every voxel of the class is equally likely, so large
+        # objects get more patches.
+        _C.DATA.TRAIN.FOREGROUND_OVERSAMPLING.BALANCE_OBJECTS = False
+        # Extra train data generation: number of times to duplicate the train data. With "random" and
+        # "foreground_oversampling" patch sampling it is the number of patches taken from each image per epoch.
         _C.DATA.TRAIN.REPLICATE = 0
         # Percentage of overlap in (y,x)/(z,y,x) when cropping validation. Set to 0 to calculate  the minimun overlap.
         # The values must be floats between range [0, 1). It needs to be a 2D tuple when using _C.PROBLEM.NDIM='2D' and
@@ -927,9 +1058,10 @@ class Config:
         # performing some augmentations, e.g. cutout. If defined it need to be (y,x)/(z,y,x) and needs to be to be a 2D
         # tuple when using _C.PROBLEM.NDIM='2D' and 3D tuple when using _C.PROBLEM.NDIM='3D'
         _C.DATA.TRAIN.RESOLUTION = (-1,)
-        # Order of the axes of the image when using Zarr/H5 images in train data.
+        # Order of the axes of the image when using Zarr/H5 images in train data. Not used for OME-Zarr images,
+        # whose axes are in their metadata (see 'DATA.OME_ZARR.IGNORE_METADATA').
         _C.DATA.TRAIN.INPUT_IMG_AXES_ORDER = "TZCYX"
-        # Order of the axes of the mask when using Zarr/H5 images in train data.
+        # Order of the axes of the mask when using Zarr/H5 images in train data. Not used for OME-Zarr images.
         _C.DATA.TRAIN.INPUT_MASK_AXES_ORDER = "TZCYX"
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1016,7 +1148,8 @@ class Config:
         # and 'DATA.VAL.INPUT_ZARR_MULTIPLE_DATA_GT_PATH' to determine the tag to find within the Zarr
         _C.DATA.VAL.INPUT_ZARR_MULTIPLE_DATA = False
         # Paths to the raw and gt within the Zarr file. Only used when 'DATA.VAL.INPUT_ZARR_MULTIPLE_DATA' is True.
-        # E.g. 'volumes.raw' for raw and 'volumes.labels.neuron_ids' for GT path.
+        # E.g. 'volumes.raw' for raw and 'volumes.labels.neuron_ids' for GT path. In an OME-Zarr image the raw path can
+        # be left empty (the image itself) and the GT path is that of its label image, e.g. 'labels.nuclei'.
         _C.DATA.VAL.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH = ""
         _C.DATA.VAL.INPUT_ZARR_MULTIPLE_DATA_GT_PATH = ""
         # For synapse detection. The information must be stored as CREMI dataset (https://cremi.org/data/)
@@ -1049,9 +1182,10 @@ class Config:
         _C.DATA.VAL.PADDING = (0, 0)
         # Not used yet.
         _C.DATA.VAL.RESOLUTION = (-1,)
-        # Order of the axes of the image when using Zarr/H5 images in validation data.
+        # Order of the axes of the image when using Zarr/H5 images in validation data. Not used for OME-Zarr images,
+        # whose axes are in their metadata (see 'DATA.OME_ZARR.IGNORE_METADATA').
         _C.DATA.VAL.INPUT_IMG_AXES_ORDER = "TZCYX"
-        # Order of the axes of the mask when using Zarr/H5 images in validation data.
+        # Order of the axes of the mask when using Zarr/H5 images in validation data. Not used for OME-Zarr images.
         _C.DATA.VAL.INPUT_MASK_AXES_ORDER = "TZCYX"
         # Remove validation images by the conditions based on their properties. When using Zarr each patch within the Zarr will be processed and will
         # not depend on 'DATA.FILTER_BY_IMAGE' variable 
@@ -1133,6 +1267,10 @@ class Config:
         _C.DATA.TEST.OVERLAP = (0, 0)
         # Padding to be done in (y,x)/(z,y,xz) when reconstructing test data. Useful to avoid patch 'border effect'
         _C.DATA.TEST.PADDING = (0, 0)
+        # Apply 'DATA.TEST.PADDING' also to images of exactly 'DATA.PATCH_SIZE' (or smaller, completed to it), which
+        # are otherwise predicted as a single patch without it. Needed by Cellpose flows, whose border cells are lost
+        # without Cellpose's zero border. No effect if 'DATA.TEST.PADDING' is 0.
+        _C.DATA.TEST.FORCE_PADDING = False
         # Whether to use median values to fill padded pixels or zeros
         _C.DATA.TEST.MEDIAN_PADDING = False
         # Region of interest (ROI) mask restricting where the inference is done. Anything greater than 0 in the mask is
@@ -1151,16 +1289,23 @@ class Config:
         _C.DATA.TEST.ROI_MASK.AXES_ORDER = ""
 
         # Test data resolution. Need to be provided in (z,y,x) order. Only applies when _C.PROBLEM.TYPE = 'DETECTION' now.
+        # For OME-Zarr images it is taken from their voxel size, relative to the x one (e.g. (10,1,1) for 40x4x4 nm).
         _C.DATA.TEST.RESOLUTION = (-1,)
-        # Order of the axes of the image when using Zarr/H5 images in test data.
+        # Whether to read the per-image test resolution from a 'resolution.json' file placed in the parent
+        # folder of 'DATA.TEST.PATH' (a mapping of image basename -> (z, y, x) resolution) instead of using
+        # 'DATA.TEST.RESOLUTION'. Images missing from the JSON fall back to 'DATA.TEST.RESOLUTION'.
+        _C.DATA.TEST.RESOLUTION_FROM_JSON = False
+        # Order of the axes of the image when using Zarr/H5 images in test data. Not used for OME-Zarr images, whose
+        # axes are in their metadata (see 'DATA.OME_ZARR.IGNORE_METADATA').
         _C.DATA.TEST.INPUT_IMG_AXES_ORDER = "TZCYX"
-        # Order of the axes of the mask when using Zarr/H5 images in test data.
+        # Order of the axes of the mask when using Zarr/H5 images in test data. Not used for OME-Zarr images.
         _C.DATA.TEST.INPUT_MASK_AXES_ORDER = "TZCYX"
         # Whether your input Zarr contains the raw images and labels together or not. Use 'DATA.TEST.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH'
         # and 'DATA.TEST.INPUT_ZARR_MULTIPLE_DATA_GT_PATH' to determine the tag to find within the Zarr
         _C.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA = False
         # Paths to the raw and gt within the Zarr file. Only used when 'DATA.TEST.INPUT_ZARR_MULTIPLE_DATA' is True.
-        # E.g. 'volumes.raw' for raw and 'volumes.labels.neuron_ids' for GT path.
+        # E.g. 'volumes.raw' for raw and 'volumes.labels.neuron_ids' for GT path. In an OME-Zarr image the raw path can
+        # be left empty (the image itself) and the GT path is that of its label image, e.g. 'labels.nuclei'.
         _C.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH = ""
         _C.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA_GT_PATH = ""
         # For synapse detection. The information must be stored as CREMI dataset (https://cremi.org/data/)
@@ -1260,7 +1405,8 @@ class Config:
         # WARNING: Only implemented for _C.TEST.BY_CHUNKS = True. It will change the zoom of each patch individually.
         # This is useful when the input image has a different resolution than the one used in the training. The value
         # is the zoom factor to be applied to each patch using scipy.ndimage.zoom.
-        # "E.g. [1,2,1,3,3] that needs to match _C.DATA.TEST.INPUT_IMG_AXES_ORDER axes"
+        # "E.g. [1,2,1,3,3] that needs to match _C.DATA.TEST.INPUT_IMG_AXES_ORDER axes". The values are taken by axis name,
+        # so for OME-Zarr images (whose axes may be in a different order, see 'DATA.OME_ZARR') each axis gets its value.
         _C.DATA.PREPROCESS.ZOOM.ZOOM_FACTOR = [1, 1, 1, 1, 1]
 
         # Gaussian blur
@@ -1363,11 +1509,18 @@ class Config:
         _C.AUGMENTOR.SHEAR = False
         # Shear range. Expected value range is around [-360, 360], with reasonable values being in the range of [-45, 45].
         _C.AUGMENTOR.SHEAR_RANGE = (-20, 20)
-        # Apply zoom to images
+        # Rescale the patch randomly
         _C.AUGMENTOR.ZOOM = False
-        # Zoom range. Scaling factor to use, where 1.0 denotes “no change” and 0.5 is zoomed out to 50 percent of the original size.
+        # What ZOOM_RANGE is relative to:
+        #   - "native": the pixel size. ZOOM_RANGE is the scale factor, 1.0 = no change, 0.5 = content at half size.
+        #   - "image": the whole image. ZOOM_RANGE is the fraction of the image area the patch covers, in (0, 1],
+        #     e.g. (0.7, 0.95): the image is resized so the patch covers that fraction of it (as torchvision's
+        #     RandomResizedCrop). For test images resized whole to the patch size (DATA.PREPROCESS.RESIZE).
+        #     2D only, requires DATA.TRAIN.PATCH_SAMPLING = 'random' and can't be used with Cellpose flows.
+        _C.AUGMENTOR.ZOOM_REFERENCE = "native"
+        # Zoom range (see ZOOM_REFERENCE)
         _C.AUGMENTOR.ZOOM_RANGE = (0.5, 1.5)
-        # Whether to apply or not zoom in Z axis (for 3D volumes).
+        # Whether to apply or not zoom in Z axis (for 3D volumes, ZOOM_REFERENCE "native").
         _C.AUGMENTOR.ZOOM_IN_Z = False
         # Apply shift
         _C.AUGMENTOR.SHIFT = False
@@ -1513,19 +1666,21 @@ class Config:
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # Architecture of the network. Possible values are:
         #   * Semantic segmentation: 'unet', 'resunet', 'resunet++', 'attention_unet', 'multiresunet', 'seunet', 'resunet_se', 'unetr', 'unext_v1', 'unext_v2',
-        #                            'hrnet' and 'stunet'
+        #                            'hrnet', 'stunet', 'dpt', 'vit_readout', 'edsr', 'rcan', 'dfcan' and 'wdsr'
         #   * Instance segmentation: 'unet', 'resunet', 'resunet++', 'attention_unet', 'multiresunet', 'seunet', 'resunet_se', 'unetr', 'unext_v1', 'unext_v2',
-        #                            'hrnet' and 'stunet'
-        #   * Detection: 'unet', 'resunet', 'resunet++', 'attention_unet', 'multiresunet', 'seunet', 'resunet_se', 'unetr', 'unext_v1', 'unext_v2', 'hrnet' and 
-        #                'stunet'
-        #   * Denoising: 'unet', 'resunet', 'resunet++', 'attention_unet', 'seunet', 'resunet_se', 'unext_v1', 'unext_v2', 'hrnet' and 'stunet'
-        #   * Super-resolution: 'edsr', 'rcan', 'dfcan', 'wdsr', 'unet', 'resunet', 'resunet++', 'seunet', 'resunet_se', 'attention_unet', 'multiresunet', 'unext_v1' 
-        #                       and 'unext_v2'
+        #                            'hrnet', 'stunet', 'dpt' and 'vit_readout'
+        #   * Detection: 'unet', 'resunet', 'resunet++', 'attention_unet', 'multiresunet', 'seunet', 'resunet_se', 'unetr', 'unext_v1', 'unext_v2', 'hrnet',
+        #                'stunet', 'dpt' and 'vit_readout'
+        #   * Denoising: 'unet', 'resunet', 'resunet++', 'attention_unet', 'multiresunet', 'seunet', 'resunet_se', 'unetr', 'unext_v1', 'unext_v2', 'hrnet',
+        #                'stunet', 'nafnet', 'dpt' and 'vit_readout'
+        #   * Super-resolution: 'edsr', 'rcan', 'dfcan', 'wdsr', 'wavelettention', 'unet', 'resunet', 'resunet++', 'seunet', 'resunet_se', 'attention_unet',
+        #                       'multiresunet', 'unext_v1' and 'unext_v2'
         #   * Self-supervision: 'unet', 'resunet', 'resunet++', 'attention_unet', 'multiresunet', 'seunet', 'resunet_se', 'unetr', 'edsr', 'rcan', 'dfcan', 'wdsr', 'vit',
-        #                       'mae', 'unext_v1', 'unext_v2', 'hrnet' and 'stunet'
-        #   * Classification: 'simple_cnn', 'vit' and 'efficientnet_b[0-7]' (only 2D)
+        #                       'mae', 'unext_v1', 'unext_v2', 'hrnet' and 'stunet'. 'mae' is required for the 'masking' pretext task and not allowed for 'crappify'
+        #   * Classification: 'simple_cnn', 'vit' and 'efficientnet_b[0-7]'
         #   * Image to image: 'edsr', 'rcan', 'dfcan', 'wdsr', 'unet', 'resunet', 'resunet++', 'seunet', 'resunet_se', 'attention_unet', 'unetr', 'multiresunet', 'unext_v1',
-        #                     'unext_v2', 'hrnet' and 'stunet'
+        #                     'unext_v2', 'hrnet', 'stunet', 'nafnet', 'rdbm', 'dpt' and 'vit_readout'
+        # 2D only: 'wdsr', 'dpt', 'vit_readout' and 'efficientnet_b[0-7]'.
         _C.MODEL.ARCHITECTURE = "unet"
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1554,6 +1709,8 @@ class Config:
         _C.MODEL.Z_DOWN = [0, 0, 0, 0]
         # Downsampling to be made in XY. This value will be the first and second integer of the MaxPooling operation. When facing anysotropic datasets set it to get better 
         # performance. Works with 'unet', 'resunet', 'resunet++', 'attention_unet', 'multiresunet', 'seunet', 'resunet_se', 'unext_v1' and 'unext_v2' architectures.
+        # Except in 'multiresunet', a level can downsample Y and X differently with a [y, x] pair, e.g. [2, 2, [1, 2]] to
+        # downsample only X in the last level (useful for very elongated images).
         _C.MODEL.YX_DOWN = [0, 0, 0, 0]
         # For each level of the model (U-Net levels), set to true or false if the dimensions of the feature maps are isotropic. Works with 'unet', 'resunet', 'resunet++',
         # 'attention_unet', 'multiresunet', 'seunet', 'resunet_se', 'unext_v1' and 'unext_v2' architectures.
@@ -1589,14 +1746,8 @@ class Config:
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # 5.1.1.2 UNETR architecture options
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # Type of ViT model to use as UNETR's backbone. Options are "custom", "vit_base_patch16", "vit_large_patch16",
-        # "vit_huge_patch14" and "sam3_vit". On "custom" setting the backbone is built with the 'MODEL.VIT_*' variables,
-        # whereas with the rest of the options all of them ('MODEL.VIT_TOKEN_SIZE' included) are set automatically.
-        # Notice that UNETR's decoder upsamples the ViT features by a factor of two on each of its levels, so the
-        # resulting token size must be a power of two: "vit_huge_patch14" can not be used and "custom" must be selected
-        # instead. "sam3_vit" builds the image encoder of SAM 3, which can be initialized with its pretrained weights
-        # through 'MODEL.VIT_PRETRAINED_WEIGHTS'. As SAM 3's 14x14 tokens are not a power of two, 16x16 ones are used
-        # here and its patch embedding is resized to them. It is 2D only, as SAM 3's pretrained weights are 2D.
+        # UNETR's ViT backbone. Same options as 'MODEL.VIT_MODEL' except "vit_huge_patch14" (token size not a power of
+        # two) and "cellpose_sam_vit".
         _C.MODEL.UNETR_VIT_MODEL = "custom"
         # Multiple of the transformer encoder layers from of which the skip connection signal is going to be extracted.
         # Leave it as -1 to decide it automatically based on the encoder selected, which spaces the skip connections
@@ -1613,19 +1764,43 @@ class Config:
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # 5.1.2 Transformer-based architectures options
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # Type of ViT model. Options are "custom", "vit_base_patch16", "vit_large_patch16", "vit_huge_patch14" and
-        # "sam3_vit". On "custom" setting the rest of the ViT parameters can be modified as other options will set
-        # them automatically. "sam3_vit" builds the image encoder of SAM 3 (Segment Anything Model 3), which can be
-        # initialized with its pretrained weights through 'MODEL.VIT_PRETRAINED_WEIGHTS'. It uses SAM 3's 14x14
-        # tokens, so 'DATA.PATCH_SIZE' must be a multiple of 14, and it is 2D only.
+        # ViT backbone of 'vit', 'dpt' and 'vit_readout' ('unetr' uses 'MODEL.UNETR_VIT_MODEL'; 'mae' is always
+        # "custom"). All but "custom" fix the geometry, ignoring the 'MODEL.VIT_*' size variables. Options:
+        #   - "custom": built from the 'MODEL.VIT_*' variables. 2D/3D.
+        #   - "vit_base_patch16": ViT-B/16 (768 dims, 12 blocks, 12 heads). 2D/3D.
+        #   - "vit_large_patch16": ViT-L/16 (1024 dims, 24 blocks, 16 heads). 2D/3D.
+        #   - "vit_huge_patch14": ViT-H/14 (1280 dims, 32 blocks, 16 heads). 2D/3D. Not for 'unetr'.
+        #   - "sam3_vit": SAM 3's image encoder (14x14 tokens, 16x16 under 'unetr'). 2D, 'vit' and 'unetr' only.
+        #     Pretrained.
+        #   - "celldino_vit": Cell-DINO's ViT-L/16 (https://doi.org/10.1371/journal.pcbi.1013828). 2D, 1 channel.
+        #     Pretrained.
+        #   - "dinov3_vit": DINOv3's ViT-L/16 (https://arxiv.org/abs/2508.10104). 2D, 1 or 3 channels. Pretrained. With
+        #     the "cpdino" weights, 'MODEL.VIT_TOKEN_STRIDE' = 8 and the 'vit_readout' settings of "cellpose_sam_vit"
+        #     below it is the whole Cellpose-DINO model.
+        #   - "dinov3_vitb": DINOv3's ViT-B/16 (768 dims, 12 blocks, 12 heads), as "dinov3_vit". "cpdino-vitb" weights.
+        #   - "cellpose_sam_vit": Cellpose-SAM's encoder (8x8 tokens). 2D, up to 3 channels, 'vit_readout' only.
+        #     Pretrained. With 'MODEL.VIT_READOUT.FEATURES' = 3, 'MODEL.VIT_READOUT.REFINE_LAYERS' = 0 and
+        #     'PROBLEM.INSTANCE_SEG.DATA_CHANNELS' = ['F', 'Gv', 'Gh'] it is the whole Cellpose-SAM model (ready for
+        #     inference).
+        # "Pretrained": weights loaded with 'MODEL.VIT_PRETRAINED_WEIGHTS'.
         _C.MODEL.VIT_MODEL = "custom"
-        # Pretrained weights to initialize the ViT backbone with. Leave it empty to train from scratch. It can be a
-        # Hugging Face repository, i.e. "facebook/sam3" or "facebook/sam3.1" (both share the same image encoder, so
-        # "sam3_vit" builds the backbone for either of them), or the path to a local file with the weights. Only used when
-        # the selected ViT is "sam3_vit" ('MODEL.VIT_MODEL' or 'MODEL.UNETR_VIT_MODEL'). Notice that SAM 3 is a gated
-        # model, so its license needs to be accepted in https://huggingface.co/facebook/sam3 and this machine needs
-        # to be authenticated (running "hf auth login" or exporting the HF_TOKEN environment variable) to download it.
-        # The weights are not downloaded when 'MODEL.LOAD_CHECKPOINT' is enabled, as the checkpoint replaces them.
+        # Pretrained weights for the ViT backbone. Leave empty to train from scratch. Only used with "sam3_vit",
+        # "celldino_vit", "dinov3_vit", "dinov3_vitb" or "cellpose_sam_vit":
+        #   - "sam3_vit": a Hugging Face repo (e.g. "facebook/sam3") or local file path. Gated model: accept the
+        #     license at https://huggingface.co/facebook/sam3 and authenticate ("hf auth login" or HF_TOKEN).
+        #   - "celldino_vit": local path to the "channel_adaptive_dino_vitl16" checkpoint. Not on the HF Hub; request
+        #     access at https://ai.meta.com/resources/models-and-libraries/cell-dino-downloads/ and download manually.
+        #   - "dinov3_vit": a Hugging Face repo ("facebook/dinov3-vitl16-pretrain-lvd1689m"), a URL or a local file
+        #     path (original "dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth" or HF "model.safetensors"). Gated model:
+        #     request access on its HF page and authenticate, or at https://ai.meta.com/resources/models-and-libraries/dinov3-downloads/.
+        #     Its RGB patch embedding is adapted to 1 channel by adding up its kernels; other channel counts need "".
+        #     Also Cellpose-DINO: "cpdino" (https://huggingface.co/mouseland/cellpose-sam), a URL or a local copy
+        #     (name starting with "cpdino"), up to 3 channels. Use a 384 'DATA.PATCH_SIZE', as Cellpose.
+        #   - "dinov3_vitb": as "dinov3_vit" with the ViT-B/16 weights ("facebook/dinov3-vitb16-pretrain-lvd1689m",
+        #     "cpdino-vitb").
+        #   - "cellpose_sam_vit": "cpsam", "cpsam_v2" (https://huggingface.co/mouseland/cellpose-sam), a URL or a
+        #     local Cellpose-SAM checkpoint. Use a 256 'DATA.PATCH_SIZE' (other sizes interpolate the position embedding).
+        # Ignored when 'MODEL.LOAD_CHECKPOINT' is enabled.
         _C.MODEL.VIT_PRETRAINED_WEIGHTS = ""
         # Size of the patches (tokens) that are extracted from the input image. Only used when the ViT model selected
         # is "custom", as the rest of them are built with the token size they were designed with (e.g. "sam3_vit"
@@ -1641,6 +1816,19 @@ class Config:
         _C.MODEL.VIT_MLP_RATIO = 4.0
         # Normalization layer epsion
         _C.MODEL.VIT_NORM_EPS = 1e-6
+        # Stride of the ViT's patch embedding. Only used by the 'dpt' and 'vit_readout' architectures. Leave it as -1
+        # to use the token size (non-overlapping tokens). A smaller value makes the tokens overlap and increases the
+        # token grid (and the compute) while keeping the patch embedding, so pretrained weights still apply: e.g. 8
+        # with 16x16 tokens doubles the grid, as Cellpose 4 does. It must be <= the token size, their difference even
+        # and 'DATA.PATCH_SIZE' divisible by it.
+        _C.MODEL.VIT_TOKEN_STRIDE = -1
+        # Stochastic depth (drop path) of the ViT's last block; it grows linearly from 0 in the first one. Only used
+        # by the 'dpt' and 'vit_readout' architectures. Cellpose 4 uses 0.4 when fine-tuning its ViT-L.
+        _C.MODEL.VIT_DROP_PATH_RATE = 0.0
+        # Whether to recompute the ViT blocks in the backward pass instead of storing their activations, which saves
+        # a lot of memory when fine-tuning large ViTs with many tokens at the cost of ~30% more training time. Only
+        # used by the 'dpt' and 'vit_readout' architectures.
+        _C.MODEL.VIT_GRAD_CHECKPOINTING = False
 
         # ViT architecture adapted for self-supervised learning with masked autoencoders (MAE). Original paper: https://arxiv.org/abs/2111.06377
         # Dimension of the embedding space for the MAE decoder
@@ -1655,6 +1843,41 @@ class Config:
         _C.MODEL.MAE_MASK_TYPE = "grid"
         # Percentage of the input image to mask (applied only when MODEL.MAE_MASK_TYPE == "random"). Value between 0 and 1.
         _C.MODEL.MAE_MASK_RATIO = 0.5
+
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        # 5.1.2.1 Dense-prediction ViT architectures ('dpt' and 'vit_readout')
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        # Both are 2D only and use the ViT encoder set in 'MODEL.VIT_MODEL' (any but "sam3_vit"). Their decoder uses
+        # 'MODEL.NORMALIZATION', 'MODEL.ACTIVATION' and, in 'vit_readout', 'MODEL.KERNEL_SIZE' and 'MODEL.DROPOUT_VALUES'.
+        #
+        # 'dpt': Dense Prediction Transformer (Ranftl et al., ICCV 2021, https://arxiv.org/abs/2103.13413). Four ViT
+        # layers are reassembled into a feature pyramid (4x, 2x, 1x and 0.5x the token grid) and fused from coarse to
+        # fine with residual convolutional units, followed by a small head to the input resolution.
+        _C.MODEL.DPT = CN()
+        # The four ViT blocks (1-indexed, increasing) the decoder reads, from the finest to the coarsest level. Leave
+        # it empty to space them evenly (e.g. [6, 12, 18, 24] with a 24-block ViT, as DPT-Large).
+        _C.MODEL.DPT.LAYERS = []
+        # Channels of the fusion stage (256 in DPT).
+        _C.MODEL.DPT.FEATURES = 256
+        # Channels of the four reassembled maps. Leave it empty to use DPT's: [256, 512, 1024, 1024] for ViTs with
+        # 1024 or more dimensions and [D/8, D/4, D/2, D] otherwise (e.g. [96, 192, 384, 768] with ViT-B).
+        _C.MODEL.DPT.REASSEMBLE_CHANNELS = []
+        # How the class token is folded into the patch tokens. Options: "project" (DPT's default), "add", "ignore".
+        _C.MODEL.DPT.READOUT = "project"
+        #
+        # 'vit_readout': ViT-Readout, following Cellpose 4 (Cellpose-SAM / CPDINO, https://github.com/MouseLand/cellpose).
+        # Only the last ViT layer is used: each token is linearly projected into its own 'stride x stride' block of
+        # pixels (pixel shuffle), so all the spatial reasoning is left to the ViT (fine-tune it, and use a small
+        # 'MODEL.VIT_TOKEN_STRIDE' for detail). A small convolutional refinement at full resolution is added on top.
+        _C.MODEL.VIT_READOUT = CN()
+        # Channels each pixel receives from the per-token readout.
+        _C.MODEL.VIT_READOUT.FEATURES = 32
+        # Number of 3x3 convolutional blocks applied at full resolution after the readout. 0 disables the refinement,
+        # leaving Cellpose's linear readout.
+        _C.MODEL.VIT_READOUT.REFINE_LAYERS = 2
+        # Whether to concatenate the input image to the readout features before the refinement (needs
+        # 'MODEL.VIT_READOUT.REFINE_LAYERS' > 0).
+        _C.MODEL.VIT_READOUT.INPUT_SKIP = True
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # 5.1.3 RCAN architecture options
@@ -1712,6 +1935,11 @@ class Config:
         _C.MODEL.STUNET.VARIANT = 'base'
         # Whether to use a pretrained version of STUNet on ImageNet
         _C.MODEL.STUNET.PRETRAINED = False
+        # Deep supervision (as in nnU-Net): during training each lower resolution decoder stage also
+        # predicts the output, and the loss is the weighted mean of all of them (the main output weighs
+        # the most). Inference is not affected. Only for 'SEMANTIC_SEG', 'INSTANCE_SEG' (not with
+        # 'E_offset' channel) and 'DETECTION' workflows
+        _C.MODEL.STUNET.DEEP_SUPERVISION = False
         # Residual blocks per stage. Only used when VARIANT = "custom"; length must equal len(DIMS).
         _C.MODEL.STUNET.DEPTH = [1, 1, 1, 1, 1, 1]
         # Channels per stage. Only used when VARIANT = "custom".
@@ -1722,13 +1950,27 @@ class Config:
         # Per-stage conv kernel size, (Z,Y,X), one entry per stage (len(DIMS)). Only used when VARIANT
         # = "custom"; set anisotropic values (e.g. [1,3,3]) to avoid mixing information across Z.
         _C.MODEL.STUNET.CONV_KERNEL_SIZES = [[3, 3, 3], [3, 3, 3], [3, 3, 3], [3, 3, 3], [3, 3, 3], [3, 3, 3]]
+        # Indices (into DATA.PATCH_SIZE's channel axis) of an "exchangeable" group of input channels
+        # whose channel-to-semantic mapping isn't stable (e.g. unsupervised per-slice GMM cluster
+        # ids that don't track the same physical structure from slice to slice). When non-empty,
+        # these channels are routed through a permutation-invariant encoder (shared per-channel 1x1
+        # conv + pooling, see biapy.models.blocks.PermInvariantChannelSetEncoder) instead of the
+        # network's regular first layer, so the result is exactly invariant to their order -- unlike
+        # unioning them into a single channel, real per-channel information survives. The remaining
+        # channels are passed through unchanged. Only used when VARIANT = "custom"; requires
+        # CLASS_SET_OUT_CHANNELS > 0. Left empty (default), this is a no-op.
+        _C.MODEL.STUNET.CLASS_SET_CHANNEL_IDXS = []
+        # Output width of the CLASS_SET_CHANNEL_IDXS group's pooled encoding. Only used when
+        # CLASS_SET_CHANNEL_IDXS is non-empty.
+        _C.MODEL.STUNET.CLASS_SET_OUT_CHANNELS = 8
+        # Pooling across the CLASS_SET_CHANNEL_IDXS group: 'max' or 'mean'. Only used when
+        # CLASS_SET_CHANNEL_IDXS is non-empty.
+        _C.MODEL.STUNET.CLASS_SET_POOLING = 'max'
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # 5.1.6 NafNet architecture options
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         _C.MODEL.NAFNET = CN()
-        # Base number of channels (width) used in the first layer and base levels.
-        _C.MODEL.NAFNET.WIDTH = 16
         # Number of NAFBlocks stacked at the bottleneck (deepest level).
         _C.MODEL.NAFNET.MIDDLE_BLK_NUM = 12
         # Number of NAFBlocks assigned to each downsampling level of the encoder.
@@ -1751,7 +1993,45 @@ class Config:
         _C.MODEL.NAFNET.GENERATOR_BACKBONE = "nafnet"
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # 5.1.7 Checkpoint options
+        # 5.1.7 RDBM (Residual Diffusion Bridge Model) architecture options
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        _C.MODEL.RDBM = CN()
+        # Base channel width of the conditional U-Net used as the bridge's denoising network.
+        _C.MODEL.RDBM.BASE_DIM = 64
+        # Channel multiplier per resolution level of the U-Net (encoder/decoder depth = len(DIM_MULTS)).
+        _C.MODEL.RDBM.DIM_MULTS = [1, 2, 4, 8]
+        # Number of discretization steps of the forward bridge process used during training.
+        _C.MODEL.RDBM.TIMESTEPS = 100
+        # Number of reverse (sampling) steps at validation/test time. Must be <= TIMESTEPS.
+        _C.MODEL.RDBM.SAMPLING_TIMESTEPS = 10
+        # Noise scale of the bridge's stochastic term.
+        _C.MODEL.RDBM.LAMB = 1.0e-4
+
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        # 5.1.8 Wavelettention architecture options
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        # Embedding dimension of the patch features.
+        _C.MODEL.WAVELETTENTION_EMBED_DIM = 180
+        # Number of RHAG (Residual Hybrid Attention Group) blocks and, per block, depth
+        # (number of HAB blocks stacked inside it). One value per group.
+        _C.MODEL.WAVELETTENTION_DEPTHS = [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6]
+        # Number of attention heads per RHAG block. Must have the same length as WAVELETTENTION_DEPTHS.
+        _C.MODEL.WAVELETTENTION_NUM_HEADS = [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6]
+        # Local window size for the window-based attention.
+        _C.MODEL.WAVELETTENTION_WINDOW_SIZE = 16
+        # Channel compression ratio inside the CAB (Convolutional Attention Block).
+        _C.MODEL.WAVELETTENTION_COMPRESS_RATIO = 3
+        # Channel squeeze factor for the channel attention inside the CAB.
+        _C.MODEL.WAVELETTENTION_SQUEEZE_FACTOR = 30
+        # Scale applied to the convolutional branch output before adding it to the attention branch.
+        _C.MODEL.WAVELETTENTION_CONV_SCALE = 0.01
+        # Overlap ratio used by the overlapping cross-attention block (OCAB).
+        _C.MODEL.WAVELETTENTION_OVERLAP_RATIO = 0.5
+        # Ratio of the MLP hidden dimension to the embedding dimension.
+        _C.MODEL.WAVELETTENTION_MLP_RATIO = 2.0
+
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        # 5.1.9 Checkpoint options
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ 
         # To load a model (and more items if available) from a given checkpoint. Items that can be loaded are defined in 'MODEL.ITEMS_TO_LOAD_FROM_CHECKPOINT'.
         _C.MODEL.LOAD_CHECKPOINT = False
@@ -1786,12 +2066,18 @@ class Config:
         # Examples: ["backbone\.layer1\..*", "backbone\.layer2\.conv.*"]
         _C.MODEL.FREEZE_LAYERS_MATCHING = []
 
+        # Passed as 'find_unused_parameters' to DistributedDataParallel. Set to True if the model has
+        # parameters that don't participate in every forward pass (e.g. some BMZ models), otherwise DDP
+        # raises "Expected to have finished reduction...". Costs a small per-iteration overhead.
+        _C.MODEL.FIND_UNUSED_PARAMETERS = False
+
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # 5.2 BioImage Model Zoo (BMZ) options
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # BMZ model export options
         _C.MODEL.BMZ = CN()
-        # DOI or nickname of the model from BMZ to load. It can not be empty if MODEL.SOURCE = "bmz".
+        # DOI or nickname of the BMZ model to load, or path to a local BMZ package ('.zip', folder or 'rdf.yaml').
+        # It can not be empty if MODEL.SOURCE = "bmz".
         _C.MODEL.BMZ.SOURCE_MODEL_ID = ""
         # Module to export the model to BMZ format. It will be activated when 'MODEL.BMZ.EXPORT.ENABLE' is set to True.
         _C.MODEL.BMZ.EXPORT = CN()
@@ -1893,57 +2179,28 @@ class Config:
         # 6. Loss definition options
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         _C.LOSS = CN()
-        # Loss type, different options depending on the workflow. If empty the default loss on each case will be set:
-        #   * Semantic segmentation:
-        #       * "CE" (default): cross entropy. Ref: https://pytorch.org/docs/stable/generated/torch.nn.CrossEntropyLoss.html
-        #       * "DICE": Dice loss. Ref: https://www.kaggle.com/code/bigironsphere/loss-function-library-keras-pytorch
-        #       * "W_CE_DICE": CE and Dice (with a weight term on each one that must sum 1). Ref: https://www.kaggle.com/code/bigironsphere/loss-function-library-keras-pytorch
-        #   * Instance segmentation: automatically set depending on the channels selected (PROBLEM.INSTANCE_SEG.DATA_CHANNELS). 
-        #     It can be also set manually with PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES. 
-        #   * Detection: CE always used. Ref: https://pytorch.org/docs/stable/generated/torch.nn.CrossEntropyLoss.html
-        #   * Denoising:
-        #       * "MAE": mean absolute error (MAE or L1 loss). Ref: https://pytorch.org/docs/stable/generated/torch.nn.L1Loss.html#torch.nn.L1Loss
-        #       * "MSE" (default): mean square error (MSE). Ref: https://pytorch.org/docs/stable/generated/torch.nn.MSELoss.html#torch.nn.MSELoss
-        #   * Super-resolution:
-        #       * "MAE" (default): mean absolute error (MAE or L1 loss). Ref: https://pytorch.org/docs/stable/generated/torch.nn.L1Loss.html#torch.nn.L1Loss
-        #       * "MSE": mean square error (MSE). Ref: https://pytorch.org/docs/stable/generated/torch.nn.MSELoss.html#torch.nn.MSELoss
-        #       * "SSIM": structural similarity index measure (SSIM). Ref: https://lightning.ai/docs/torchmetrics/stable/image/structural_similarity.html#torchmetrics.image.StructuralSimilarityIndexMeasure
-        #       * "W_MAE_SSIM": MAE and SSIM (with a weight term on each one that must sum 1).
-        #       * "W_MSE_SSIM": MSE and SSIM (with a weight term on each one that must sum 1).
-        #   * Self-supervision:
-        #       These losses can only be set when PROBLEM.SELF_SUPERVISED.PRETEXT_TASK = "crappify". Otherwise it will be automatically set to MSE when
-        #       PROBLEM.SELF_SUPERVISED.PRETEXT_TASK = "masking".
-        #       * "MAE" (default): mean absolute error (MAE or L1 loss). Ref: https://pytorch.org/docs/stable/generated/torch.nn.L1Loss.html#torch.nn.L1Loss
-        #       * "MSE": mean square error (MSE). Ref: https://pytorch.org/docs/stable/generated/torch.nn.MSELoss.html#torch.nn.MSELoss
-        #       * "SSIM": structural similarity index measure (SSIM). Ref: https://lightning.ai/docs/torchmetrics/stable/image/structural_similarity.html#torchmetrics.image.StructuralSimilarityIndexMeasure
-        #       * "W_MAE_SSIM": MAE and SSIM (with a weight term on each one that must sum 1).
-        #       * "W_MSE_SSIM": MSE and SSIM (with a weight term on each one that must sum 1).
-        #   * Classification:
-        #       * "CE" (default): cross entropy. Ref: https://pytorch.org/docs/stable/generated/torch.nn.CrossEntropyLoss.html
-        #   * Image to image:
-        #       * "MAE" (default): mean absolute error (MAE or L1 loss). Ref: https://pytorch.org/docs/stable/generated/torch.nn.L1Loss.html#torch.nn.L1Loss
-        #       * "MSE": mean square error (MSE). Ref: https://pytorch.org/docs/stable/generated/torch.nn.MSELoss.html#torch.nn.MSELoss
-        #       * "SSIM": structural similarity index measure (SSIM). Ref: https://lightning.ai/docs/torchmetrics/stable/image/structural_similarity.html#torchmetrics.image.StructuralSimilarityIndexMeasure
-        #       * "W_MAE_SSIM": MAE and SSIM (with a weight term on each one that must sum 1).
-        #       * "W_MSE_SSIM": MSE and SSIM (with a weight term on each one that must sum 1).
-        #   * Image to image, when PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ENABLE is True (output is affinities):
-        #       * "MEMBRANE_REPAIR_AFFINITY": weighted combination of up to 4 sub-losses; a weight of 0
-        #         skips that term entirely (LOSS.WEIGHTS = [w_bce, w_malis, w_cldice, w_svox]):
-        #           - weighted BCE on the affinity logits (foreground/background balanced).
-        #           - MALIS (constrained maximin-affinity loss). Ref: Turaga et al., "Maximin Affinity Learning
-        #             of Image Segmentation" (https://arxiv.org/abs/0911.5372)
-        #           - clDice + spurious-component penalty on a sigmoid-derived membrane probability. Ref: Shit
-        #             et al., "clDice - A Novel Topology-Preserving Loss Function for Tubular Structure
-        #             Segmentation" (https://arxiv.org/abs/2003.07311)
-        #           - Supervoxel-based structure-aware loss (critical-component-weighted BCE). Ref: Grim et
-        #             al., "Efficient Connectivity-Preserving Instance Segmentation with Supervoxel-Based Loss
-        #             Function" (https://arxiv.org/abs/2501.01022), adapted from
-        #             https://github.com/AllenNeuralDynamics/supervoxel-loss
-        _C.LOSS.TYPE = ""
-        # Weights to be applied in multiple loss combination cases, by multiplying the corresponding weight to each loss. For example, in the case of "W_CE_DICE", the final loss will be:
-        # LOSS.WEIGHTS[0] * CE + LOSS.WEIGHTS[1] * DICE. The length of the list must be equal to the number of losses that are combined.
-        # For "MEMBRANE_REPAIR_AFFINITY" it must have 4 entries: [w_bce, w_malis, w_cldice, w_svox].
-        _C.LOSS.WEIGHTS = [1.0, 1.0]
+        # List of individually-weighted loss names to sum:
+        #   sum(LOSS.WEIGHTS[i] * loss_i(pred, target) for i, loss_i in enumerate(LOSS.TYPE))
+        # 'LOSS.WEIGHTS' must be the same length. Empty -> per-workflow default (see each
+        # workflow's 'define_metrics'). Old single-string combos (e.g. "W_MAE_SSIM") still work,
+        # auto-converted in check_configuration.py. Valid names per workflow:
+        #   * Semantic segmentation: "CE" (default), "DICE", or ["DICE", "CE"] together (fused
+        #     CE+Dice, not decomposed). "CLDICE" (soft clDice over the foreground classes) can be added
+        #     to any of them, e.g. ["DICE", "CE", "CLDICE"] with weights [1, 1, 0.5].
+        #   * Instance segmentation: set via PROBLEM.INSTANCE_SEG.DATA_CHANNELS(_LOSSES).
+        #   * Detection: always CE. Classification: always "CE".
+        #   * Continuous-image (DENOISING, SUPER_RESOLUTION, SELF_SUPERVISED, IMAGE_TO_IMAGE):
+        #     "MAE" (default), "MSE", "PCC", "CHARBONNIER", "VGG", "LPIPS", "SSIM", "LAPLACIAN",
+        #     "FFT", "RFFT" -- see 'continuous_image_loss_registry' in metrics.py. DENOISING only
+        #     supports a single ["MSE"] or ["BCE"]/["HINGE"], never a multi-term mix.
+        #   * IMAGE_TO_IMAGE/DENOISING also accept "BCE" or "HINGE" (adversarial term, mutually
+        #     exclusive, needs a discriminator; knobs under LOSS.GAN below).
+        #   * INSTANCE_SEG with PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ENABLE: empty (per-channel losses), "BCE", "MALIS",
+        #     "CLDICE", "SVOX" for DATA_CHANNELS ['A'] (at least one positive weight), or ["SKOOTS"] for the SKOOTS and
+        #     'F', 'P'(, 'C') targets (LOSS.SKOOTS).
+        _C.LOSS.TYPE = []
+        # Same length as LOSS.TYPE. Unlike the old "W_*" strings, weights don't need to sum to 1.
+        _C.LOSS.WEIGHTS = []
         # To weight classes in an imbalanced dataset. Options available are:
         #   * 'none': no class rebalancing is applied
         #   * 'manual': the weights provided in LOSS.CLASS_WEIGHTS are used to weight each class. This is valid for semantic segmentation, instance segmentation (when instance+classes are predicted) 
@@ -1953,7 +2210,8 @@ class Config:
         # The length of the list must be equal to the number of classes.
         _C.LOSS.CLASS_WEIGHTS = []
         # Whether to ignore a value in the loss and metric calculation. This is only available when LOSS.TYPE == "CE". This value will not only
-        # be ignored in the loss computation but in the metrics, e.g. IoU.
+        # be ignored in the loss computation but in the metrics, e.g. IoU. In membrane repair it marks ignored voxels in the
+        # membrane channel: they are excluded from its normalization, fed as 0 and the affinities between two of them ignored.
         _C.LOSS.IGNORE_INDEX = -1
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1975,35 +2233,31 @@ class Config:
         _C.LOSS.SKELETON_RECALL.TUBE_DILATIONS = 1
         _C.LOSS.SKELETON_RECALL.TARGET_CHANNEL = "F"
 
-        # Fine-grained GAN composition. Set any weight to 0.0 to disable that term.
-        # Used when LOSS.TYPE == "CYCLEGAN".
-        _C.LOSS.CYCLEGAN = CN()
-        # GAN loss type: "bce" (label smoothing) or "hinge".
-        _C.LOSS.CYCLEGAN.GAN_TYPE = "bce"
-        # Weight for adversarial BCE/hinge term.
-        _C.LOSS.CYCLEGAN.LAMBDA_GAN = 1.0
-        # Weight for L1 reconstruction term.
-        _C.LOSS.CYCLEGAN.LAMBDA_RECON = 10.0
-        # Weight for Charbonnier (robust L1) reconstruction term.
-        _C.LOSS.CYCLEGAN.LAMBDA_CHARB = 0.0
-        # Weight for MSE reconstruction term.
-        _C.LOSS.CYCLEGAN.DELTA_MSE = 0.0
-        # Weight for VGG perceptual term.
-        _C.LOSS.CYCLEGAN.ALPHA_PERCEPTUAL = 0.0
-        # Weight for LPIPS perceptual term.
-        _C.LOSS.CYCLEGAN.LAMBDA_LPIPS = 0.0
-        # Weight for SSIM term.
-        _C.LOSS.CYCLEGAN.GAMMA_SSIM = 1.0
-        # Weight for Laplacian edge loss term.
-        _C.LOSS.CYCLEGAN.LAMBDA_LAP = 0.0
-        # Weight for edge loss term (adds to LAMBDA_LAP internally).
-        _C.LOSS.CYCLEGAN.LAMBDA_EDGE = 0.0
-        # Weight for FFT high-frequency loss term.
-        _C.LOSS.CYCLEGAN.LAMBDA_FFT = 0.0
-        # Weight for RFFT L1 loss term.
-        _C.LOSS.CYCLEGAN.LAMBDA_RFFT = 0.0
+        # Adversarial-term knobs beyond its weight/formula (those live in LOSS.TYPE/LOSS.WEIGHTS,
+        # picking "BCE" or "HINGE"). Used only when one of those is present.
+        _C.LOSS.GAN = CN()
         # R1 gradient penalty coefficient (0.0 to disable).
-        _C.LOSS.CYCLEGAN.R1_GAMMA = 0.0
+        _C.LOSS.GAN.R1_GAMMA = 0.0
+        # If True, scale the adversarial weight by the VQGAN adaptive weight (recon/adv
+        # gradient-norm ratio) instead of using it as a fixed scalar.
+        _C.LOSS.GAN.ADAPTIVE_GAN_WEIGHT = False
+
+        # "SKOOTS" loss options (membrane-repair SKOOTS target). Each channel term is a Tversky loss,
+        # 1 - TP / (TP + alpha * FP + beta * FN); the 'H'/'V'/'Z' term scores, with a Gaussian of width sigma, how
+        # close each moved voxel lands to its skeleton point.
+        _C.LOSS.SKOOTS = CN()
+        # Sigma per axis (z, y, x) at the first epoch, in voxels.
+        _C.LOSS.SKOOTS.INITIAL_SIGMA = (20.0, 20.0, 20.0)
+        # [multiplier, fraction] pairs: sigma is multiplied by 'multiplier' from epoch fraction * TRAIN.EPOCHS on.
+        _C.LOSS.SKOOTS.SIGMA_DECAY = [[0.66, 0.02], [0.66, 0.08], [0.66, 0.15]]
+        # (alpha, beta) of the Tversky loss of the 'F', 'P' and 'H'/'V'/'Z' terms.
+        _C.LOSS.SKOOTS.FOREGROUND_TVERSKY = (0.5, 0.5)
+        _C.LOSS.SKOOTS.SKELETON_TVERSKY = (0.5, 1.5)
+        _C.LOSS.SKOOTS.EMBED_TVERSKY = (0.25, 0.75)
+        # (alpha, beta) of the Tversky loss of the 'C' term ('F', 'P', 'C' target only). Starts with the 'F' term.
+        _C.LOSS.SKOOTS.CONTOUR_TVERSKY = (0.5, 0.5)
+        # Fraction of TRAIN.EPOCHS after which the 'F', 'P' and 'H'/'V'/'Z' terms start being used.
+        _C.LOSS.SKOOTS.START_FRACTIONS = (0.0, 0.001, 0.0)
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # 7. Training phase options
@@ -2028,9 +2282,13 @@ class Config:
         _C.TRAIN.PATIENCE = -1
         # Metrics to apply during training. Depending on the workflow different ones can be applied. If empty, some
         # default metrics will be configured automatically:
-        #   * Semantic segmentation: 'iou' (called also Jaccard index)
-        #   * Instance segmentation: automatically set depending on the channels selected (PROBLEM.INSTANCE_SEG.DATA_CHANNELS).
-        #   * Detection: 'iou' (called also Jaccard index)
+        #   * Semantic segmentation: 'iou' (called also Jaccard index). Options: 'iou', 'dice' and 'accuracy'
+        #   * Instance segmentation: 'iou'. Options: 'iou', 'dice' and 'accuracy'. They are measured on each binary channel
+        #                            selected in PROBLEM.INSTANCE_SEG.DATA_CHANNELS (and on the class channel, if any),
+        #                            while L1 is always used for the regression channels (e.g. distances)
+        #   * Detection: 'iou' (called also Jaccard index). Options: 'iou', 'dice' and 'accuracy'
+        #   Note: in the binary case 'iou' and 'dice' are measured over the foreground, while in the multiclass case they
+        #         are averaged over the classes. 'accuracy' is the fraction of correctly classified pixels/voxels.
         #   * Denoising: 'mae', 'mse'
         #   * Super-resolution: "psnr", "mae", "mse", "ssim", "pcc"
         #   * Self-supervision: "psnr", "mae", "mse", "ssim", "pcc"
@@ -2044,6 +2302,13 @@ class Config:
         # Callbacks
         # To determine which value monitor to consider which epoch consider the best to save. Currently not used.
         _C.TRAIN.CHECKPOINT_MONITOR = "val_loss"
+
+        # Epochs to save a preview of the model's predictions on a fixed set of samples to PATHS.TRAIN_PRED_SAMPLES. Set it to -1 to not do it.
+        _C.TRAIN.SAVE_TRAIN_PREDS_FREQ = -1
+        # Number of fixed samples to track when 'TRAIN.SAVE_TRAIN_PREDS_FREQ' != -1.
+        _C.TRAIN.SAVE_TRAIN_PREDS_NUM_SAMPLES = 1
+        # Whether to also render the tracked samples inline (Jupyter/Colab only; ignored elsewhere).
+        _C.TRAIN.SAVE_TRAIN_PREDS_SHOW = False
         # Add profiler callback to the training
         # _C.TRAIN.PROFILER = False
         # # Batch range to be analyzed
@@ -2129,10 +2394,13 @@ class Config:
         _C.TEST.FULL_IMG = False
         # Metrics to apply during test/inference. Depending on the workflow different ones can be applied. If empty, some
         # default metrics will be configured automatically:
-        #   * Semantic segmentation: 'iou' (called also Jaccard index)
-        #   * Instance segmentation: automatically set depending on the channels selected (PROBLEM.INSTANCE_SEG.DATA_CHANNELS).
-        #                            Instance metrics will be always calculated.
-        #   * Detection: 'iou' (called also Jaccard index)
+        #   * Semantic segmentation: 'iou' (called also Jaccard index). Options: 'iou', 'dice' and 'accuracy'
+        #   * Instance segmentation: 'iou'. Options: 'iou', 'dice' and 'accuracy'. They are measured on each binary channel
+        #                            selected in PROBLEM.INSTANCE_SEG.DATA_CHANNELS (and on the class channel, if any),
+        #                            while L1 is always used for the regression channels (e.g. distances). Instance
+        #                            metrics will be always calculated.
+        #   * Detection: 'iou' (called also Jaccard index). Options: 'iou', 'dice' and 'accuracy'. Detection metrics
+        #                (precision, recall, F1...) will be always calculated.
         #   * Denoising: 'mae', 'mse'
         #   * Super-resolution: "psnr", "mae", "mse", "ssim", "pcc". Additionally, if only if PROBLEM.NDIM == '2D', these
         #                       can also be selected:  "fid", "is", "lpips"
@@ -2155,8 +2423,9 @@ class Config:
         #     denoising / super-resolution / image-to-image / self-supervised: the border region of the
         #     prediction and GT is excluded before computing pixel-wise metrics (IoU, MAE, MSE, SSIM,
         #     PSNR, etc).
-        #   * Object-level instance segmentation & membrane-repair matching: the predicted/GT instance
-        #     label images are cropped by this amount before matching.
+        #   * Object-level instance segmentation & membrane-repair matching: a copy of the predicted/GT
+        #     instance label images has this border region blacked out (kept at the original shape)
+        #     before matching, so the TP/FP/FN color map stays full-size too.
         #   * Detection: points (predicted or GT) whose coordinates fall in the border region are
         #     excluded from the precision/recall/F1 computation.
         #   * Classification: not applicable (no spatial dimension to crop); must be left empty.
@@ -2361,18 +2630,20 @@ class Config:
         # 'perimeter', 'sphericity' (3D)
         _C.TEST.POST_PROCESSING.MEASURE_PROPERTIES = CN()
         _C.TEST.POST_PROCESSING.MEASURE_PROPERTIES.ENABLE = False
-        # List of properties to measure on each instance. The following properties will be always calculated: label, npixels, areas, centers, elongation (2D), 
-        # sphericities (2D)/circularities (3D), diameters, perimeter (2D)/surface_area (3D). Apart from them, you can select more properties to be calculated
+        # List of properties to measure on each instance. The following properties will be always calculated: label, npixels, areas, centers, elongation,
+        # circularities (2D)/sphericities (3D), diameters, perimeter (2D)/surface_area (3D). Apart from them, you can select more properties to be calculated
         # based on scikit-image regionprops function. Check the following link for a detailed list of the extra available properties you can request:
         # https://scikit-image.org/docs/stable/api/skimage.measure.html#skimage.measure.regionprops
+        # All properties except 'npixels' are measured taking into account DATA.TEST.RESOLUTION (in physical units), so they are correct for
+        # anisotropic data. Because of that, a few regionprops properties (e.g. 'moments_hu', 'perimeter_crofton') are only available for isotropic data.
         # Default property description is as follows:
         #   * 'circularity' is defined as the ratio of area over the square of the perimeter, normalized such that the value for a disk equals
         #     one: (4 * PI * area) / (perimeter^2). Only measurable for 2D images (use sphericity for 3D images). While values of circularity
         #     range theoretically within the interval [0;1], the measurements errors of the perimeter may produce circularity values above 1
         #     (Lehmann et al., 201211 ; https://doi.org/10.1093/bioinformatics/btw413).
         #
-        #   * 'elongation' is the inverse of the circularity. The values of elongation range from 1 for round particles and increase for
-        #     elongated particles. Calculated as: (perimeter^2)/(4 * PI * area) . It is only measurable for 2D images.
+        #   * 'elongation' is the ratio between the major and minor axis lengths of the ellipse (2D) or ellipsoid (3D) with the same second
+        #     moments as the instance. It is 1 for disks/balls and increases for elongated instances (inf if the minor axis is zero, e.g. 1-pixel-wide lines).
         #
         #   * 'npixels' corresponds to the sum of pixels that compose an instance.
         #
@@ -2380,11 +2651,10 @@ class Config:
         #     image for simplicity, but that will be the volume in that case). In the resulting statistics 'volume' will appear in that
         #     case too.
         #
-        #   * 'diameter' calculated with the bounding box and by taking the maximum value of the box in x and y axes. In 3D, z axis
-        #     is also taken into account. Does not take into account the image resolution.
+        #   * 'diameter' is the maximum Feret diameter, i.e. the largest distance between two pixel centers of the instance.
         #
-        #   * 'perimeter', in 2D, approximates the contour as a line through the centers of border pixels using a 4-connectivity. In 3D,
-        #     it corresponds to the surface area.
+        #   * 'perimeter', in 2D, approximates the contour as a line through the centers of border pixels using a 4-connectivity (marching
+        #     squares contour if the resolution is anisotropic). In 3D, it corresponds to the surface area of the marching cubes mesh.
         #
         #   * 'sphericity', in 3D, it is the ratio of the squared volume over the cube of the surface area, normalized such that the value
         #     for a ball equals one: (36 * PI)*((volume^2)/(perimeter^3)). Only measurable for 3D images (use circularity for 2D images).
@@ -2494,6 +2764,7 @@ class Config:
         )
         _C.PATHS.RESULT_DIR.DET_ASSOC_POINTS = os.path.join(_C.PATHS.RESULT_DIR.PATH, "point_associations")
         _C.PATHS.RESULT_DIR.INST_ASSOC_POINTS = os.path.join(_C.PATHS.RESULT_DIR.PATH, "instance_associations")
+        _C.PATHS.RESULT_DIR.TRACKING = os.path.join(_C.PATHS.RESULT_DIR.PATH, "tracking")
         # Path to store the BMZ model created 
         _C.PATHS.BMZ_EXPORT_PATH = os.path.join(_C.PATHS.RESULT_DIR.PATH, "BMZ_files")
 
@@ -2502,6 +2773,11 @@ class Config:
 
         # Name of the folder where the charts of the loss and metrics values while training the network are stored.
         _C.PATHS.CHARTS = os.path.join(_C.PATHS.RESULT_DIR.PATH, "charts")
+        # Folder where TRAIN.SAVE_TRAIN_PREDS_FREQ previews are stored.
+        _C.PATHS.TRAIN_PRED_SAMPLES = os.path.join(_C.PATHS.RESULT_DIR.PATH, "train_pred_samples")
+        # Folder where the class locations of DATA.TRAIN.PATCH_SAMPLING = "foreground_oversampling" are stored (a
+        # subfolder for the training data and another for the validation data).
+        _C.PATHS.CLASS_LOCATIONS = os.path.join(_C.PATHS.RESULT_DIR.PATH, "class_locations")
         # Folder where samples of DA will be stored
         _C.PATHS.DA_SAMPLES = os.path.join(_C.PATHS.RESULT_DIR.PATH, "aug")
         # Folder where generator samples (X) will be stored
@@ -2667,3 +2943,98 @@ def update_dependencies(cfg) -> None:
         call.PATHS.RESULT_DIR.PATH,
         "test_" + "".join(call.PROBLEM.INSTANCE_SEG.DATA_CHANNELS) + "_instance_channels",
     )
+
+
+def filter_cfg_to_schema(cfg_dict: dict, schema: CN) -> dict:
+    """
+    Keep only the keys of ``cfg_dict`` that exist in the ``schema`` CfgNode (recursively).
+
+    Used to drop runtime-derived keys (e.g. ``PATHS.TEST_FULL_GT_H5``) that a saved config
+    embeds but that are not part of the default configuration schema, so it can be merged
+    back cleanly.
+    """
+    out = {}
+    for k, v in cfg_dict.items():
+        if k not in schema:
+            continue
+        sv = schema[k]
+        if isinstance(v, dict) and isinstance(sv, CN):
+            out[k] = filter_cfg_to_schema(v, sv)
+        else:
+            out[k] = v
+    return out
+
+
+@functools.lru_cache(maxsize=1)
+def _job_derived_keys() -> frozenset:
+    """
+    Dotted keys whose default is built from the job's ``result_dir``/``name`` (``PATHS.*``
+    output folders and ``LOG.*``), found by comparing the defaults of two different jobs.
+    """
+
+    def _walk(node_a: CN, node_b: CN, prefix: str):
+        for k, v in node_a.items():
+            if isinstance(v, CN):
+                yield from _walk(v, node_b[k], prefix + k + ".")
+            elif v != node_b[k]:
+                yield prefix + k
+
+    defaults_a = Config("/job_a", "job_a_1").get_cfg_defaults()
+    defaults_b = Config("/job_b", "job_b_1").get_cfg_defaults()
+    return frozenset(_walk(defaults_a, defaults_b, ""))
+
+
+def remove_job_paths(cfg_dict: dict, job_dir: Optional[str] = None, job_identifier: Optional[str] = None) -> dict:
+    """
+    Remove (in-place) the output locations derived from a job from a configuration dict.
+
+    These are the keys whose default is built from ``result_dir``/``name`` (``PATHS.*`` result,
+    checkpoint and debug folders, ``LOG.*``). Once removed, they are derived again from the
+    ``result_dir``/``name`` of the job the configuration is loaded into, instead of pointing to
+    the original job's folders. Nodes left empty are dropped too.
+
+    Parameters
+    ----------
+    cfg_dict : dict
+        Configuration as a plain dict.
+
+    job_dir : str, optional
+        Folder of the job the configuration comes from. If given, only the locations inside it
+        (or equal to ``job_identifier``) are removed, so the ones the user set elsewhere are
+        kept. If not, all of them are removed (e.g. for a configuration embedded in a
+        checkpoint, whose job folder is unknown).
+
+    job_identifier : str, optional
+        Identifier of that job (``<name>_<run_id>``), used e.g. as ``LOG.LOG_FILE_PREFIX``.
+
+    Returns
+    -------
+    dict
+        ``cfg_dict``, for convenience.
+    """
+    if job_dir is not None:
+        job_dir = os.path.abspath(job_dir)
+
+    def _from_job(value) -> bool:
+        if job_dir is None:
+            return True
+        if not isinstance(value, str) or value == "":
+            return False
+        path = os.path.abspath(value)
+        return value == job_identifier or path == job_dir or path.startswith(job_dir + os.sep)
+
+    for key in _job_derived_keys():
+        *parents, leaf = key.split(".")
+        nodes = [cfg_dict]
+        for name in parents:
+            if not isinstance(nodes[-1].get(name), dict):
+                break
+            nodes.append(nodes[-1][name])
+        else:
+            if leaf in nodes[-1] and _from_job(nodes[-1][leaf]):
+                del nodes[-1][leaf]
+                for parent, node, name in reversed(list(zip(nodes[:-1], nodes[1:], parents))):
+                    if node:
+                        break
+                    del parent[name]
+    return cfg_dict

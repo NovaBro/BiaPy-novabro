@@ -10,7 +10,6 @@ It includes functionalities for:
 """
 import os
 import re
-import warnings
 import biapy
 import yaml
 import numpy as np
@@ -23,8 +22,7 @@ from pathlib import Path
 
 from bioimageio.spec.model.v0_4 import ModelDescr as ModelDescr_v0_4
 from bioimageio.spec.model.v0_5 import ModelDescr as ModelDescr_v0_5
-from bioimageio.spec._internal.types import ImportantFileSource
-from bioimageio.spec._internal.io_basics import Sha256
+from bioimageio.spec.common import FileSource, Sha256
 from bioimageio.spec.model.v0_5 import (
     ArchitectureFromFileDescr,
     ArchitectureFromLibraryDescr,
@@ -67,7 +65,7 @@ def download_to_local_path(source, sha256=None, suffix=""):
     
 def get_bmz_model_info(
     model: ModelDescr_v0_4 | ModelDescr_v0_5, spec_version: Version = Version("0.4.0")
-) -> Tuple[ImportantFileSource, Sha256 | None, ArchitectureFromFileDescr | ArchitectureFromLibraryDescr]:
+) -> Tuple[FileSource, Sha256 | None, ArchitectureFromFileDescr | ArchitectureFromLibraryDescr]:
     """
     Gather model info depending on its spec version. Currently supports ``v0_4`` and ``v0_5`` spec model.
 
@@ -333,7 +331,71 @@ def extract_BMZ_sample_and_cover(
 
     return rimg, cover_raw, cover_gt
 
-def create_model_cover(img, img_gt, out_path, patch_size=256, is_3d=False, workflow="semantic-segmentation"):
+# Meaning of BiaPy's instance channel codes, for the cover labels
+BIAPY_CHANNEL_DESCRIPTIONS = {
+    "F": "foreground",
+    "B": "background",
+    "P": "central part",
+    "C": "contour",
+    "H": "horizontal distance",
+    "V": "vertical distance",
+    "Z": "depth distance",
+    "Db": "distance to boundary",
+    "Dc": "distance to center",
+    "Dn": "distance to neighbor",
+    "D": "signed distance",
+    "T": "touching area",
+    "Gv": "vertical flow",
+    "Gh": "horizontal flow",
+    "Gz": "depth flow",
+    "F_pre": "presynaptic sites",
+    "F_post": "postsynaptic sites",
+}
+
+
+def _channel_to_uint8(x: NDArray) -> NDArray:
+    """One channel to uint8 for display: [0, 1] or [min, max] to [0, 255], zero at mid-gray if it is signed."""
+    x = x.astype(np.float32)
+    if x.min() < 0:
+        return np.clip(127.5 + 127.5 * x / max(float(np.abs(x).max()), 1e-8), 0, 255).astype(np.uint8)
+    if x.max() <= 1:
+        return (255 * x).astype(np.uint8)
+    return np.clip(255 * (x - x.min()) / max(float(x.max() - x.min()), 1e-8), 0, 255).astype(np.uint8)
+
+
+def _flows_to_rgb(gv: NDArray, gh: NDArray) -> NDArray:
+    """Flows as an RGB image, as Cellpose's ``dx_to_circ``: the direction is the hue, the magnitude the brightness."""
+    mag = np.sqrt(gv.astype(np.float32) ** 2 + gh.astype(np.float32) ** 2)
+    lo, hi = np.percentile(mag, 1), np.percentile(mag, 99)
+    mag = 255 * np.clip((mag - lo) / (hi - lo), 0, 1) / 2 if hi - lo > 1e-3 else np.zeros_like(mag)
+    angles = np.arctan2(gh, gv) + np.pi
+    return np.stack(
+        [np.clip(mag * (np.cos(angles + k * 2 * np.pi / 3) + 1), 0, 255) for k in range(3)], axis=-1
+    ).astype(np.uint8)
+
+
+def _add_labels(panels: NDArray, labels: list, patch_size: int) -> NDArray:
+    """Write ``labels`` in a strip under each ``patch_size``-wide panel of an RGB image."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    strip = max(24, patch_size // 9)
+    try:
+        font = ImageFont.load_default(size=int(strip * 0.6))
+    except TypeError:  # Pillow < 10.1
+        font = ImageFont.load_default()
+    out = Image.new("RGB", (panels.shape[1], panels.shape[0] + strip), (255, 255, 255))
+    out.paste(Image.fromarray(panels), (0, 0))
+    draw = ImageDraw.Draw(out)
+    for i, label in enumerate(labels):
+        x0, x1 = i * patch_size, (i + 1) * patch_size
+        w = draw.textlength(label, font=font)
+        draw.text(((x0 + x1 - w) / 2, panels.shape[0] + strip * 0.15), label, fill=(0, 0, 0), font=font)
+    return np.array(out)
+
+
+def create_model_cover(
+    img, img_gt, out_path, patch_size=256, is_3d=False, workflow="semantic-segmentation", channel_names=None
+):
     """
     Create a cover based on the files that will be read from ``file_pointers``.
 
@@ -358,6 +420,10 @@ def create_model_cover(img, img_gt, out_path, patch_size=256, is_3d=False, workf
         Workflow to create the cover to. Options are: [``"semantic-segmentation"``, ``"instance-segmentation"``,
         ``"detection"``, ``"denoising"``, ``"super-resolution"``, ``"self-supervised"``, ``"classification"``,
         ``"image-to-image"``]
+
+    channel_names : List[str], optional
+        Names of the ``img_gt`` channels. With several channels each one is shown in its own panel and labeled (BiaPy
+        channel codes are labeled with their meaning, e.g. "Gv: vertical flow").
 
     Returns
     -------
@@ -418,24 +484,34 @@ def create_model_cover(img, img_gt, out_path, patch_size=256, is_3d=False, workf
     elif workflow in ["classification"]:
         # In classification the img_gt is a class index, so just create a cover with the image
         out = img.copy()
+    elif img_gt.shape[-1] > 1:
+        # Image and each img_gt channel side-by-side; Cellpose flows (Gv, Gh) in a single panel colored as Cellpose
+        names = list(channel_names) if channel_names is not None and len(channel_names) == img_gt.shape[-1] else None
+        panels, labels = [img], ["input"]
+        for c in range(img_gt.shape[-1]):
+            n = names[c] if names else None
+            if names and n == "Gh" and "Gv" in names:
+                continue
+            if names and n == "Gv" and "Gh" in names:
+                panels.append(_flows_to_rgb(img_gt[..., c], img_gt[..., names.index("Gh")]))
+                labels.append("Gv+Gh: flows")
+                continue
+            panels.append(np.repeat(_channel_to_uint8(img_gt[..., c])[..., None], 3, axis=-1))
+            labels.append(f"{n}: {BIAPY_CHANNEL_DESCRIPTIONS[n]}" if n in BIAPY_CHANNEL_DESCRIPTIONS else str(n))
+        out = np.concatenate(panels, axis=1).astype(np.uint8)
+        if names:
+            out = _add_labels(out, labels, patch_size)
     else:
         if img_gt.max() <= 1:
             img_gt = (img_gt * 255).astype(np.uint8)
 
         # Create cover with image and img_gt split by the diagonal
-        if img_gt.shape[-1] == 1:
-            out = np.ones(img.shape, dtype="uint8")
-            for c in range(img.shape[-1]):
-                outc = np.tril(img[..., c])
-                img_gt_tril = outc == 0
-                outc[img_gt_tril] = np.triu(img_gt[..., 0])[img_gt_tril]
-                out[..., c] = outc
-        else:
-            # Create cover with image and img_gt side-by-side considering all channels of the img_gt
-            out = np.ones((patch_size, patch_size * (img_gt.shape[-1] + 1), 3), dtype=img.dtype)
-            out[:, :patch_size] = img.copy()
-            for c in range(img_gt.shape[-1]):
-                out[:, patch_size * (c + 1) : patch_size * (c + 2)] = np.stack((img_gt[..., c],) * 3, axis=-1)
+        out = np.ones(img.shape, dtype="uint8")
+        for c in range(img.shape[-1]):
+            outc = np.tril(img[..., c])
+            img_gt_tril = outc == 0
+            outc[img_gt_tril] = np.triu(img_gt[..., 0])[img_gt_tril]
+            out[..., c] = outc
 
     # Save the cover
     os.makedirs(out_path, exist_ok=True)
@@ -551,6 +627,19 @@ def create_model_doc(
     biapy_cfg = biapy_obj.cfg # type: ignore
     workflow = biapy_obj.workflow # type: ignore
 
+    # References: the works to cite for this configuration (biapy/citations/references.yaml), then the ones given
+    from biapy.citations import Citation, get_citations, load_references
+
+    citations = get_citations(biapy_cfg, extra=bmz_cfg.get("cite") or [])
+
+    def ref(ref_id: str, reason: str) -> str:
+        """"[n]": the number of a work in the references (added if the configuration does not cite it)."""
+        for i, c in enumerate(citations, start=1):
+            if c.id == ref_id:
+                return f"[{i}]"
+        citations.append(Citation(ref_id, [reason], load_references()["references"][ref_id]))
+        return f"[{len(citations)}]"
+
     # Workflow name
     if biapy_cfg.PROBLEM.TYPE == "SEMANTIC_SEG":
         workflow_name = "Semantic segmentation"
@@ -560,7 +649,7 @@ def create_model_doc(
         workflow_name = "Instance segmentation"
         workflow_tag = "instance_segmentation"
         metrics_used = "- Intersection over Union (IoU), also referred as the [Jaccard index](https://en.wikipedia.org/wiki/Jaccard_index), is essentially a method to quantify the percent of overlap between the target mask and the prediction output. In this workflow, as in BiaPy a botton-down approach is used to generate the final instances, IoU is used to measure the model output with the mask created out of the instances."
-        metrics_used += "\n- Matching metrics, which focus on quantifying correctly predicted instances, transforming instance segmentation results into an object detection framework. In this paradigm, the emphasis shifts from uniquely labeled instances to detecting the presence or absence of instances. This transformation is achieved by establishing a criterion for instance overlap, commonly measured through IoU. Unlike traditional segmentation evaluations that rely on nuanced pixel-level overlaps, this approach simplifies assessment by classifying instances as successful true positives (TP) based on a predefined IoU threshold. In BiaPy, the following metrics are implemented: false positives (FP), true positives (TP), false negatives (FN), [precision](https://en.wikipedia.org/wiki/Precision_and_recall), [recall](https://en.wikipedia.org/wiki/Precision_and_recall), [accuracy](https://en.wikipedia.org/wiki/Accuracy_and_precision#In_binary_classification), [F1-score](https://en.wikipedia.org/wiki/Precision_and_recall#F-measure), mean_true_score (mean IoUs of matched true positives but normalized by the total number of GT objects) and panoptic_quality, which is defined as in Eq. 1 of [Kirillov et al. 'Panoptic Segmentation', CVPR 2019](https://openaccess.thecvf.com/content_CVPR_2019/papers/Kirillov_Panoptic_Segmentation_CVPR_2019_paper.pdf). You can find more information of these matching metrics in [3]."
+        metrics_used += "\n- Matching metrics, which focus on quantifying correctly predicted instances, transforming instance segmentation results into an object detection framework. In this paradigm, the emphasis shifts from uniquely labeled instances to detecting the presence or absence of instances. This transformation is achieved by establishing a criterion for instance overlap, commonly measured through IoU. Unlike traditional segmentation evaluations that rely on nuanced pixel-level overlaps, this approach simplifies assessment by classifying instances as successful true positives (TP) based on a predefined IoU threshold. In BiaPy, the following metrics are implemented: false positives (FP), true positives (TP), false negatives (FN), [precision](https://en.wikipedia.org/wiki/Precision_and_recall), [recall](https://en.wikipedia.org/wiki/Precision_and_recall), [accuracy](https://en.wikipedia.org/wiki/Accuracy_and_precision#In_binary_classification), [F1-score](https://en.wikipedia.org/wiki/Precision_and_recall#F-measure), mean_true_score (mean IoUs of matched true positives but normalized by the total number of GT objects) and panoptic_quality, which is defined as in Eq. 1 of [Kirillov et al. 'Panoptic Segmentation', CVPR 2019](https://openaccess.thecvf.com/content_CVPR_2019/papers/Kirillov_Panoptic_Segmentation_CVPR_2019_paper.pdf). You can find more information of these matching metrics in " + ref("biapy_instance_seg", "Matching metrics") + "."
     elif biapy_cfg.PROBLEM.TYPE == "DETECTION":
         workflow_name = "Object detection"
         workflow_tag = "detection"
@@ -633,7 +722,12 @@ def create_model_doc(
     if biapy_cfg.DATA.NORMALIZATION.TYPE == "div":
         preproc_info = "- Division to 255 (or 65535 if uint16) to scale the data to [0,1] range.\n"
     elif biapy_cfg.DATA.NORMALIZATION.TYPE == "scale_range":
-        preproc_info = "- Scaling the range to [0-max] and then dividing by the maximum value of the data.\n"
+        lower_perc = biapy_cfg.DATA.NORMALIZATION.SCALE_RANGE.LOWER_PERC
+        upper_perc = biapy_cfg.DATA.NORMALIZATION.SCALE_RANGE.UPPER_PERC
+        if (lower_perc, upper_perc) == (0, 100):
+            preproc_info = "- Scaling the range to [0-max] and then dividing by the maximum value of the data.\n"
+        else:
+            preproc_info = f"- Scaling the {lower_perc}-{upper_perc} percentiles to [0, 1] (no clipping).\n"
     elif biapy_cfg.DATA.NORMALIZATION.TYPE == "zero_mean_unit_variance":    
         preproc_info = "- Zero mean and unit variance normalization. "
         if any(x for x in biapy_cfg.DATA.NORMALIZATION.ZERO_MEAN_UNIT_VAR.MEAN_VAL if x > 0):
@@ -655,7 +749,7 @@ def create_model_doc(
     preproc_info += "- Normalization and percentile clipping values calculated from the complete image.\n"
  
     try:
-        with open(cfg_file, "r") as file:
+        with open(cfg_file, "r", encoding="utf-8") as file:
             cfg_data = yaml.safe_load(file)
     except:
         cfg_data = {}
@@ -693,7 +787,7 @@ def create_model_doc(
     message += "\n"
     message += "## Training details\n"
     message += "\n"
-    message += f"This model was trained using [BiaPy](https://biapyx.github.io/) [1]. Complete information on how to train this model can be found in BiaPy's documentation, specifically under [{workflow_name.lower()} workflow](https://biapy.readthedocs.io/en/latest/workflows/{workflow_tag}.html) description. If you want to reproduce this model training please use the configuration described below (Technical specification section).\n"
+    message += f"This model was trained using [BiaPy](https://biapyx.github.io/) {ref('biapy', 'BiaPy')}. Complete information on how to train this model can be found in BiaPy's documentation, specifically under [{workflow_name.lower()} workflow](https://biapy.readthedocs.io/en/latest/workflows/{workflow_tag}.html) description. If you want to reproduce this model training please use the configuration described below (Technical specification section).\n"
     message += "\n"
     message += "### Training Data\n"
     message += "\n"
@@ -735,7 +829,7 @@ def create_model_doc(
                     message += f"- {line}\n"
         message += "\n**Clarifications on the terminology:**\n"
         if "merge patches" in workflow.test_metrics_message:
-            message += "As discussed in [2], it is common to divide the images into smaller patches for processing (and even more when working with 3D images). This approach can lead to discrepancies in metric calculations depending on whether they are computed on individual patches or on the reconstructed full images. To address this, we provide metrics calculated in different manners. Normally the metrics reported are 'merge patches'. Below are explanations for the terms used:\n"
+            message += "As discussed in " + ref("biapy_unet_architectures", "Metrics on patches and on complete images") + ", it is common to divide the images into smaller patches for processing (and even more when working with 3D images). This approach can lead to discrepancies in metric calculations depending on whether they are computed on individual patches or on the reconstructed full images. To address this, we provide metrics calculated in different manners. Normally the metrics reported are 'merge patches'. Below are explanations for the terms used:\n"
             message += "- Metrics labeled as 'per patch' are calculated on the patches extracted from the images\n"
             message += "- Metrics labeled as 'merge patches' are calculated on the complete images after reconstructing them from the patches\n"
         else: # full image case
@@ -769,43 +863,9 @@ def create_model_doc(
     message += f"{author_mes}\n"
     message += "\n"
     message += "## References\n"
-    message += "[1] Franco-Barranco, Daniel, et al. \"BiaPy: Accessible deep learning on bioimages.\" Nature Methods (2025): 1-3.\n"
-    ref_count = 2
-    if model_arch in ["unet", "resunet", "seunet", "resunet_se", "attention_unet"]:
-        message += f"[{ref_count}] Franco-Barranco, Daniel, Arrate Muñoz-Barrutia, and Ignacio Arganda-Carreras. \"Stable deep neural network architectures for mitochondria segmentation on electron microscopy volumes.\" Neuroinformatics 20.2 (2022): 437-450.\n"
-    elif model_arch  == "dfcan":
-        message += f"[{ref_count}] Qiao, Chang, et al. \"Evaluation and development of deep neural networks for image super-resolution in optical microscopy.\" Nature methods 18.2 (2021): 194-202.\n"
-    elif model_arch == "edsr":
-        message += f"[{ref_count}] Lim, Bee, et al. \"Enhanced deep residual networks for single image super-resolution.\" Proceedings of the IEEE conference on computer vision and pattern recognition workshops. 2017.\n"
-    elif model_arch == "efficientnet":
-        message += f"[{ref_count}] Tan, Mingxing, and Quoc Le. \"Efficientnet: Rethinking model scaling for convolutional neural networks.\" International conference on machine learning. PMLR, 2019.\n"
-    elif "hrnet" in model_arch:
-        message += f"[{ref_count}] Wang, Jingdong, et al. \"Deep high-resolution representation learning for visual recognition.\" IEEE transactions on pattern analysis and machine intelligence 43.10 (2020): 3349-3364.\n"
-    elif model_arch == "mae":
-        message += f"[{ref_count}] He, Kaiming, et al. \"Masked autoencoders are scalable vision learners.\" Proceedings of the IEEE/CVF conference on computer vision and pattern recognition. 2022.\n"
-    elif model_arch == "multiresunet":
-        message += f"[{ref_count}] Ibtehaz, Nabil, and M. Sohel Rahman. \"MultiResUNet: Rethinking the U-Net architecture for multimodal biomedical image segmentation.\" Neural networks 121 (2020): 74-87.\n"
-    elif model_arch == "rcan":
-        message += f"[{ref_count}] Zhang, Yulun, et al. \"Image super-resolution using very deep residual channel attention networks.\" Proceedings of the European conference on computer vision (ECCV). 2018.\n"
-    elif model_arch == "resunet++":
-        message += f"[{ref_count}] Jha, Debesh, et al. \"Resunet++: An advanced architecture for medical image segmentation.\" 2019 IEEE international symposium on multimedia (ISM). IEEE, 2019.\n"
-    elif model_arch in ["resunet_se", "seunet"]:
-        message += f"[{ref_count}] Hu, Jie, Li Shen, and Gang Sun. \"Squeeze-and-excitation networks.\" Proceedings of the IEEE conference on computer vision and pattern recognition. 2018.\n"
-    elif model_arch == "unet":
-        message += f"[{ref_count}] Ronneberger, Olaf, Philipp Fischer, and Thomas Brox. \"U-net: Convolutional networks for biomedical image segmentation.\" International Conference on Medical image computing and computer-assisted intervention. Cham: Springer international publishing, 2015.\n"
-    elif model_arch == "unetr":
-        message += f"[{ref_count}] Hatamizadeh, Ali, et al. \"Unetr: Transformers for 3d medical image segmentation.\" Proceedings of the IEEE/CVF winter conference on applications of computer vision. 2022.\n"
-    elif model_arch == "unext_v1":
-        message += f"[{ref_count}] Liu, Zhuang, et al. \"A convnet for the 2020s.\" Proceedings of the IEEE/CVF conference on computer vision and pattern recognition. 2022.\n"
-    elif model_arch == "unext_v2":
-        message += f"[{ref_count}] Woo, Sanghyun, et al. \"Convnext v2: Co-designing and scaling convnets with masked autoencoders.\" Proceedings of the IEEE/CVF conference on computer vision and pattern recognition. 2023.\n"
-    else:
-        warnings.warn(f"No reference available for model architecture '{model_arch}'")
-        ref_count -= 1  # No reference added
-    ref_count += 1
-    if biapy_cfg.PROBLEM.TYPE == "INSTANCE_SEG":
-        message += f"[{ref_count}] Franco-Barranco, Daniel, et al. \"Current progress and challenges in large-scale 3d mitochondria instance segmentation.\" IEEE transactions on medical imaging 42.12 (2023): 3956-3971.\n"
-        ref_count += 1
+    message += "\n"
+    for i, c in enumerate(citations, start=1):
+        message += f"[{i}] {c.text()}\n\n"
     f = open(doc_output_path, "w")
     f.write(message)
     f.close()

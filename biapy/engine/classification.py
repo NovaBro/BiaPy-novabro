@@ -7,6 +7,7 @@ It handles data loading, model setup, metrics, predictions, and result saving fo
 single-label classification problems.
 """
 import os
+import json
 import torch
 import math
 import numpy as np
@@ -14,7 +15,7 @@ import pandas as pd
 from tqdm import tqdm
 from sklearn.metrics import accuracy_score, confusion_matrix, classification_report
 from torchmetrics import Accuracy
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
 from numpy.typing import NDArray
 
 from biapy.engine.base_workflow import Base_Workflow
@@ -24,7 +25,7 @@ from biapy.data.data_manipulation import (
     load_and_prepare_cls_test_data,
     prepare_in_memory_test_data,
 )
-from biapy.utils.misc import is_main_process, MetricLogger
+from biapy.utils.misc import is_main_process, MetricLogger, build_preview_spec, os_walk_clean
 from biapy.engine.metrics import loss_encapsulation
 
 
@@ -175,7 +176,7 @@ class Classification_Workflow(Base_Workflow):
         self.test_metrics.append(confusion_matrix)
         self.test_metric_names.append("Confusion matrix")
 
-        if self.cfg.LOSS.TYPE == "CE":
+        if [str(n).upper() for n in self.cfg.LOSS.TYPE] == ["CE"]:
             self.loss = loss_encapsulation(torch.nn.CrossEntropyLoss())
 
         super().define_metrics()
@@ -225,6 +226,89 @@ class Classification_Workflow(Base_Workflow):
                 if metric_logger:
                     metric_logger.meters[list_names_to_use[i]].update(val)
         return out_metrics
+
+    def _train_pred_raw_to_numpy(self, pred_raw) -> Optional[NDArray]:
+        """Not an image: scores are saved by _save_train_pred_extra."""
+        return None
+
+    def _train_pred_preview_spec(self, n_input: int, n_gt: Optional[int], n_pred: int) -> Dict[str, List[Dict]]:
+        """Only the input is an image; classes are shown as text."""
+        return {"input": build_preview_spec(n_input, "composite"), "gt": [], "pred": []}
+
+    def _train_pred_class_names(self) -> List[str]:
+        """Class names: the training data class folders."""
+        if getattr(self, "_train_pred_classes", None) is None:
+            try:
+                self._train_pred_classes = list(next(os_walk_clean(self.cfg.DATA.TRAIN.PATH))[1])
+            except Exception:
+                self._train_pred_classes = []
+            if len(self._train_pred_classes) != self.cfg.DATA.N_CLASSES:
+                self._train_pred_classes = [str(i) for i in range(self.cfg.DATA.N_CLASSES)]
+        return self._train_pred_classes
+
+    def _select_train_pred_samples(self, items: List[Any], n: int) -> List[int]:
+        """Samples of as many classes as possible: one of each class in turn, in dataset order."""
+        by_class: Dict[int, List[int]] = {}
+        for k, item in enumerate(items):
+            t = np.asarray(item[1].cpu() if torch.is_tensor(item[1]) else item[1]).reshape(-1)
+            by_class.setdefault(int(np.argmax(t)) if t.size > 1 else int(t[0]), []).append(k)
+        chosen: List[int] = []
+        while len(chosen) < min(n, len(items)):
+            for ks in by_class.values():
+                if ks and len(chosen) < n:
+                    chosen.append(ks.pop(0))
+        return chosen
+
+    def _train_pred_samples_info(self, info: Dict):
+        """Add class names and each sample's GT class."""
+        info["class_names"] = self._train_pred_class_names()
+        targets = self._train_pred_sample_targets_raw
+        if targets is None:
+            return
+        targets = np.asarray(targets).reshape(len(targets), -1)
+        for sample, t in zip(info["samples"], targets):
+            sample["gt_class"] = int(np.argmax(t)) if t.size > 1 else int(t[0])
+
+    def _train_pred_scores(self, pred_raw) -> NDArray:
+        """(samples, classes) probabilities of the tracked samples."""
+        if isinstance(pred_raw, dict):
+            pred_raw = pred_raw["pred"]
+        return pred_raw.detach().float().cpu().numpy().reshape(len(pred_raw), -1)
+
+    def _save_train_pred_extra(self, pred_raw, out_dir: str):
+        """Save the class scores in scores.json."""
+        scores = self._train_pred_scores(pred_raw)
+        n = len(scores)
+        os.makedirs(out_dir, exist_ok=True)
+        tmp = os.path.join(out_dir, "scores.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(
+                {"samples": [
+                    {"file": str(k).zfill(len(str(n))) + ".tif", "pred_class": int(np.argmax(s)),
+                     "scores": [round(float(v), 4) for v in s]}
+                    for k, s in enumerate(scores)
+                ]},
+                f,
+                indent=2,
+            )
+        os.replace(tmp, os.path.join(out_dir, "scores.json"))
+
+    def _train_pred_sample_captions(self, pred_raw) -> Optional[List[str]]:
+        """"GT: <class> | pred: <class> (<prob>)" per sample."""
+        names = self._train_pred_class_names()
+        targets = self._train_pred_sample_targets_raw
+        gt = None
+        if targets is not None:
+            targets = np.asarray(targets).reshape(len(targets), -1)
+            gt = [int(np.argmax(t)) if t.size > 1 else int(t[0]) for t in targets]
+        captions = []
+        for k, s in enumerate(self._train_pred_scores(pred_raw)):
+            c = int(np.argmax(s))
+            text = f"pred: {names[c] if c < len(names) else c} ({100 * float(s[c]):.0f}%)"
+            if gt is not None and k < len(gt):
+                text = f"GT: {names[gt[k]] if gt[k] < len(names) else gt[k]} | " + text
+            captions.append(text)
+        return captions
 
     def prepare_targets(self, targets, batch):
         """
@@ -371,6 +455,9 @@ class Classification_Workflow(Base_Workflow):
             p = p.cpu().numpy()
             p = np.argmax(p, axis=1)
             self.all_pred.append(p)
+            for c in p:
+                if self.return_prediction:
+                    self._predictions.append({"role": "final", "data": int(c)})
 
         if self.current_sample["Y"] is not None and self.all_gt is not None:
             self.all_gt.append(self.current_sample["Y"])
@@ -415,9 +502,10 @@ class Classification_Workflow(Base_Workflow):
         t_filename = [x.path for x in self.test_filenames]
         df = pd.DataFrame(t_filename, columns=["filename"])
         df["class"] = self.all_pred
-        f = os.path.join(self.cfg.PATHS.RESULT_DIR.PATH, "predictions.csv")
-        os.makedirs(self.cfg.PATHS.RESULT_DIR.PATH, exist_ok=True)
-        df.to_csv(f, index=False, header=True)
+        if self.save_to_disk:
+            f = os.path.join(self.cfg.PATHS.RESULT_DIR.PATH, "predictions.csv")
+            os.makedirs(self.cfg.PATHS.RESULT_DIR.PATH, exist_ok=True)
+            df.to_csv(f, index=False, header=True)
 
         # Calculate the metrics
         if self.cfg.DATA.TEST.LOAD_GT and self.all_gt is not None:

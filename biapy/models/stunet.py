@@ -2,6 +2,7 @@
 Standalone STU-Net (STUNet) implementation extracted from OrgMIM (https://github.com/yanchaoz/OrgMIM).
 
 This file is self-contained (PyTorch only) and provides:
+
 - BasicResBlock
 - Upsample_Layer_nearest
 - STUNet (3D segmentation network)
@@ -9,14 +10,16 @@ This file is self-contained (PyTorch only) and provides:
 - Optional pretrained-encoder loading helpers (compatible with OrgMIM checkpoints)
 
 Origin:
+
 - Adapted from OrgMIM: https://github.com/yanchaoz/OrgMIM
 
 Notes:
+
 - Supports both 2D (Conv2d/InstanceNorm2d) and 3D (Conv3d/InstanceNorm3d), selected from
   the number of dimensions in ``image_shape`` (see ``STUNet.ndim``).
-- By default, forward() returns a list with a single element: [full_res_logits].
-  If deep supervision is enabled (deep_supervision=True),
-  it returns a tuple like nnU-Net: (full_res, upscaled_aux1, upscaled_aux2, ...)
+- forward() returns the full resolution output. If deep supervision is enabled (deep_supervision=True),
+  in training mode it also returns the outputs of the lower resolution decoder stages, like nnU-Net:
+  [full_res, aux1, aux2, ...] (see ``STUNet.forward``).
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import torch
 from torch import nn
 
-from biapy.models.blocks import init_weights, prepare_activation_layers
+from biapy.models.blocks import PermInvariantChannelSetEncoder, init_weights, prepare_activation_layers
 
 class BasicResBlock(nn.Module):
     """
@@ -145,7 +148,7 @@ class STUNet(nn.Module):
 
     conv_kernel_sizes : Optional[Sequence[Sequence[int]]]
         Convolution kernel sizes per stage.
-    
+
     explicit_activations : bool, optional
         If True, uses explicit activation functions in the last layers.
 
@@ -153,7 +156,26 @@ class STUNet(nn.Module):
         Activation functions to apply to the outputs if `explicit_activations` is True.
 
     deep_supervision : bool
-        Whether to enable deep supervision (multiple outputs).
+        Whether to enable deep supervision: in training mode the model also returns the output of each
+        lower resolution decoder stage (see ``STUNet.forward``), to be used with
+        ``biapy.engine.metrics.deep_supervision_loss``. In evaluation mode only the full resolution
+        output is returned, so inference is not affected.
+
+    class_set_idxs : sequence of int, optional
+        Indices (into ``image_shape``'s channel axis) of an "exchangeable" group of input
+        channels whose channel-to-semantic mapping isn't stable (e.g. unsupervised per-slice
+        cluster ids). When given, these channels are routed through a
+        ``PermInvariantChannelSetEncoder`` (see ``biapy.models.blocks``) instead of the network's
+        regular first layer, so the result is invariant to their order. The remaining channels
+        are passed through unchanged. Requires ``class_set_out_channels > 0``.
+
+    class_set_out_channels : int, optional
+        Output width of the ``class_set_idxs`` group's pooled encoding. Only used when
+        ``class_set_idxs`` is given.
+
+    class_set_pooling : str, optional
+        ``'max'`` or ``'mean'`` pooling across the ``class_set_idxs`` group. Only used when
+        ``class_set_idxs`` is given.
 
     return_one_tensor : bool
         If True, concatenates all outputs into a single tensor along the channel dimension.
@@ -177,6 +199,9 @@ class STUNet(nn.Module):
         return_one_tensor: bool = False,
         *,
         deep_supervision: bool = True,
+        class_set_idxs: Optional[Sequence[int]] = None,
+        class_set_out_channels: int = 0,
+        class_set_pooling: str = "max",
     ):
         super().__init__()
 
@@ -193,6 +218,21 @@ class STUNet(nn.Module):
         self.image_shape = image_shape
         self.ndim = 3 if len(image_shape) == 4 else 2
         self.input_channels = int(image_shape[-1])
+
+        self.class_set_idxs = list(class_set_idxs) if class_set_idxs else []
+        if self.class_set_idxs:
+            if class_set_out_channels <= 0:
+                raise ValueError("'class_set_out_channels' must be > 0 when 'class_set_idxs' is given.")
+            self.regular_idxs = [i for i in range(self.input_channels) if i not in self.class_set_idxs]
+            self.class_set_encoder = PermInvariantChannelSetEncoder(
+                out_channels=class_set_out_channels, ndim=self.ndim, pooling=class_set_pooling
+            )
+            # Everything downstream (stage0's first conv included) is built at the post-adapter
+            # width: len(regular channels) + the pooled group's width, not the raw input width.
+            self.input_channels = len(self.regular_idxs) + class_set_out_channels
+        else:
+            self.regular_idxs = []
+            self.class_set_encoder = None
 
         if self.explicit_activations:
             assert len(head_activations) == sum(output_channels), "If 'explicit_activations' is True, 'head_activations' needs to "
@@ -214,7 +254,6 @@ class STUNet(nn.Module):
 
         self.final_nonlin = nn.Identity()  # logits
         self._deep_supervision = bool(deep_supervision)
-        self.upscale_logits = False
 
         if conv_kernel_sizes is None or pool_op_kernel_sizes is None:
             raise ValueError("pool_op_kernel_sizes and conv_kernel_sizes must be provided (see STUNet_* helpers).")
@@ -308,18 +347,14 @@ class STUNet(nn.Module):
             self.conv_blocks_localization.append(stage)
 
         # -----------------------------------------
-        # Outputs (one per decoder stage, nnU-Net style)
+        # Outputs (one per decoder stage with deep supervision, nnU-Net style)
         # -----------------------------------------
-        self.seg_outputs = nn.ModuleList()
+        self.seg_outputs = nn.ModuleList([self.conv_op(dims[0], output_channels[0], kernel_size=1, padding="same")])
+        # Apart from 'seg_outputs' so checkpoints without deep supervision keep loading
+        self.aux_seg_outputs = nn.ModuleList()
         if self._deep_supervision:
-            for ds in range(len(self.conv_blocks_localization)):
-                self.seg_outputs.append(self.conv_op(dims[-2 - ds], output_channels[0], kernel_size=1, padding="same"))
-        else:
-            # Only create the final resolution head
-            self.seg_outputs.append(self.conv_op(dims[0], output_channels[0], kernel_size=1, padding="same"))
-
-        # Deep supervision upscalers (OrgMIM uses identity lambdas)
-        self.upscale_logits_ops = nn.ModuleList([nn.Identity() for _ in range(num_pool - 1)])
+            for u in range(num_pool - 1):
+                self.aux_seg_outputs.append(self.conv_op(dims[-2 - u], output_channels[0], kernel_size=1, padding="same"))
 
         # To store which head corresponds to which output channel in the multi-head scenario
         self.heads = nn.Sequential()
@@ -339,12 +374,19 @@ class STUNet(nn.Module):
 
         Returns
         -------
-        Dict or torch.Tensor
+        Dict, torch.Tensor or list
             Model output. Returns a dictionary if multi-head or contrastive outputs are enabled,
-            otherwise returns the main prediction tensor.
+            otherwise returns the main prediction tensor. With deep supervision, and only in training
+            mode, there is one output per decoder stage, from the full resolution one to the lowest
+            resolution one: a list of tensors, or a dictionary of lists if it is multi-head.
         """
         skips: List[torch.Tensor] = []
-        seg_outputs: List[torch.Tensor] = []
+        aux_outputs: List[torch.Tensor] = []
+
+        if self.class_set_encoder is not None:
+            regular = x[:, self.regular_idxs]
+            pooled = self.class_set_encoder(x[:, self.class_set_idxs])
+            x = torch.cat([regular, pooled], dim=1)
 
         # encoder (collect skips except bottleneck)
         for d in range(len(self.conv_blocks_context) - 1):
@@ -355,26 +397,35 @@ class STUNet(nn.Module):
         x = self.conv_blocks_context[-1](x)
 
         # decoder
-        seg_output_cont = 0
         for u in range(len(self.conv_blocks_localization)):
             x = self.upsample_layers[u](x)
             x = torch.cat((x, skips[-(u + 1)]), dim=1)
             x = self.conv_blocks_localization[u](x)
-            if self._deep_supervision or u == len(self.conv_blocks_localization) - 1:
-                seg_outputs.append(self.final_nonlin(self.seg_outputs[seg_output_cont](x)))
-                seg_output_cont += 1
+            if self.training and u < len(self.aux_seg_outputs):
+                aux_outputs.append(self.final_nonlin(self.aux_seg_outputs[u](x)))
 
-        # Regular output
-        # if self._deep_supervision:
-        #     feats = [seg_outputs[-1]] + [
-        #             op(aux) for op, aux in zip(list(self.upscale_logits_ops)[::-1], seg_outputs[:-1][::-1])
-        #         ]
-        # else:
-        # For now we deactivate deep supervision 
-        feats = seg_outputs[-1]
+        seg_outputs = [self.final_nonlin(self.seg_outputs[0](x))] + aux_outputs[::-1]
+        outputs = [self._heads_forward(feats) for feats in seg_outputs]
+        if len(outputs) == 1:
+            return outputs[0]
+        if isinstance(outputs[0], dict):
+            return {k: [o[k] for o in outputs] for k in outputs[0]}
+        return outputs
 
-        out_dict = {}
+    def _heads_forward(self, feats: torch.Tensor):
+        """
+        Pass the features of one decoder stage through the output heads.
 
+        Parameters
+        ----------
+        feats : torch.Tensor
+            Output of a ``seg_outputs``/``aux_seg_outputs`` layer.
+
+        Returns
+        -------
+        Dict or torch.Tensor
+            Output of the heads, as described in :meth:`forward` for a single output.
+        """
         # Pass the features through the output heads
         class_outs, outs = [], []
         for i, head in enumerate(self.heads):
@@ -412,6 +463,10 @@ class STUNet(nn.Module):
                 else:
                     return out_dict["pred"]
             return out_dict
+
+    def last_layer(self) -> torch.nn.Parameter:
+        """Weight of the true final conv (pre output-activation), for VQGAN-style adaptive GAN weighting."""
+        return self.heads[-1].weight
 
 
 # --------------------------------------------------------------------------------------
@@ -516,7 +571,10 @@ def build_stunet(variant: str, image_shape: Tuple[int, ...] = (256, 256, 1), out
                  pretrained: Union[bool, str] = False, map_location: str = "cpu", return_one_tensor: bool = False,
                  depth: Optional[Sequence[int]] = None, dims: Optional[Sequence[int]] = None,
                  pool_op_kernel_sizes: Optional[Sequence[Sequence[int]]] = None,
-                 conv_kernel_sizes: Optional[Sequence[Sequence[int]]] = None) -> STUNet:
+                 conv_kernel_sizes: Optional[Sequence[Sequence[int]]] = None,
+                 class_set_idxs: Optional[Sequence[int]] = None,
+                 class_set_out_channels: int = 0,
+                 class_set_pooling: str = "max") -> STUNet:
     """
     Build a STUNet model (small, base, large, custom) with optional pretrained encoder loading.
 
@@ -537,7 +595,10 @@ def build_stunet(variant: str, image_shape: Tuple[int, ...] = (256, 256, 1), out
     head_activations : List[List[str]]
         Activation functions for outputs.
     deep_supervision : bool
-        Whether to enable deep supervision (multiple outputs).
+        Whether to enable deep supervision: in training mode the model also returns the output of each
+        lower resolution decoder stage (see ``STUNet.forward``), to be used with
+        ``biapy.engine.metrics.deep_supervision_loss``. In evaluation mode only the full resolution
+        output is returned, so inference is not affected.
     pretrained : Union[bool, str]
         If True, load default pretrained weights for the variant.
         If str, it can be a key in PRETRAINED_STUNET or a URL.
@@ -555,8 +616,16 @@ def build_stunet(variant: str, image_shape: Tuple[int, ...] = (256, 256, 1), out
     conv_kernel_sizes : sequence of sequence of int, optional
         Only used when ``variant == "custom"``. Per-stage (potentially anisotropic) convolution
         kernel sizes, same length as ``dims`` -- see ``STUNet``.
+    class_set_idxs, class_set_out_channels, class_set_pooling
+        Only used when ``variant == "custom"`` (forwarded to ``STUNet`` -- see its docstring).
+        Not supported together with a pretrained small/base/large checkpoint, whose stem weights
+        assume the plain, unreduced input width.
     """
     v = variant.lower()
+    if class_set_idxs and v != "custom":
+        raise ValueError(
+            f"'class_set_idxs' is only supported with variant == 'custom' (got variant={variant!r})."
+        )
     if v == "small":
         model = STUNet_small(
             image_shape=image_shape, output_channels=output_channels, output_channel_info=output_channel_info,
@@ -589,6 +658,8 @@ def build_stunet(variant: str, image_shape: Tuple[int, ...] = (256, 256, 1), out
             deep_supervision=deep_supervision, explicit_activations=explicit_activations, head_activations=head_activations,
             return_one_tensor=return_one_tensor,
             depth=depth, dims=dims, pool_op_kernel_sizes=pool_op_kernel_sizes, conv_kernel_sizes=conv_kernel_sizes,
+            class_set_idxs=class_set_idxs, class_set_out_channels=class_set_out_channels,
+            class_set_pooling=class_set_pooling,
         )
         if pretrained is True:
             raise ValueError(

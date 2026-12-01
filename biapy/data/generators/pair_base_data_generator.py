@@ -16,6 +16,9 @@ from typing import (
     Union,
 )
 import warnings
+import re
+import itertools
+from collections import Counter, defaultdict
 import numpy as np
 import random
 import torch
@@ -31,9 +34,15 @@ from biapy.data.generators.augmentors import *
 from biapy.utils.misc import is_main_process, os_walk_clean
 from biapy.data.data_manipulation import pad_to_shape, load_img_data, extract_patch_within_image, enlarge_coords
 from biapy.data.data_3D_manipulation import extract_patch_from_efficient_file
-from biapy.data.dataset import BiaPyDataset
+from biapy.data.dataset import BiaPyDataset, PatchCoords
 from biapy.data.norm import normalize_image, normalize_mask, update_mask_norm_info
-from biapy.data.pre_processing import labels_into_channels, channel_physical_offsets
+from biapy.data.pre_processing import (
+    labels_into_channels,
+    channel_physical_offsets,
+    instance_channel_needs_regen,
+    resize_images,
+)
+from biapy.data.patch_sampling import pick_center, shift_center
 
 
 class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
@@ -84,10 +93,20 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         To make zoom on images.
 
     zoom_range : tuple of floats, optional
-        Zoom range to apply. E. g. ``(0.8, 1.2)``.
+        Zoom range to apply (see ``zoom_reference``). E. g. ``(0.8, 1.2)``.
 
     zoom_in_z: bool, optional
         Whether to apply or not zoom in Z axis.
+
+    zoom_reference : str, optional
+        What ``zoom_range`` is relative to. ``"native"``: the pixel size (scale factor). ``"image"``: the
+        whole image, ``zoom_range`` being the fraction of its area the patch covers; the full image/mask is
+        resized to ``patch_size / sqrt(s)`` per axis (never below the patch size) before the random crop.
+        2D only.
+
+    is_y_mask : bool, optional
+        Whether Y is a categorical mask (nearest-neighbor resizing) or continuous data (same
+        interpolation as X), used by ``preprocess_f`` and the ``"image"`` zoom.
 
     shift : float, optional
         To make shifts.
@@ -299,6 +318,15 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         If it is an array, it should represent the probability map used to make random crops when
         ``random_crops_in_DA`` is set. If str given should be the path to read these maps from.
 
+    class_locations : biapy.data.patch_sampling.ClassLocations, optional
+        Where the voxels of each class of every sample are, to centre patches on the foreground
+        (``DATA.TRAIN.PATCH_SAMPLING = "foreground_oversampling"``).
+
+    foreground_oversampling : dict, optional
+        ``percent``, ``per_batch``, ``center_jitter`` and ``balance_objects`` of
+        ``DATA.TRAIN.FOREGROUND_OVERSAMPLING``. With ``per_batch`` the indexes come as ``(index, force_foreground)`` from
+        :class:`biapy.data.patch_sampling.ForegroundOversamplingBatchSampler`.
+
     val : bool, optional
         Advise the generator that the images will be to validate the model to not make random crops (as the val.
         data must be the same on each epoch). Valid when ``random_crops_in_DA`` is set.
@@ -352,26 +380,7 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         Cellpose reference diameter (pixels) the model is trained at (``DIAM_MEAN``). When > 0 and flow
         channels are present, each training patch is rescaled in-plane by
         ``DIAM_MEAN / diameter`` (the per-file diameter, read from ``DatasetFile.diameter``) so cells
-        become ~``DIAM_MEAN`` pixels. ``0.0`` (default) disables the rescale. The random scale jitter
-        applied on top of this normalization during training is controlled by ``cellpose_scale_range``
-        (Cellpose's ``scale_range``), independently of the general ``zoom`` augmentation.
-
-    cellpose_scale_range : float, optional
-        Cellpose-style random scale jitter (``CELLPOSE.SCALE_RANGE``) folded into the per-image diameter
-        rescale during training. Each patch is scaled by ``(1 - cellpose_scale_range / 2) +
-        cellpose_scale_range * U[0, 1)``, i.e. uniformly in ``[1 - cellpose_scale_range / 2,
-        1 + cellpose_scale_range / 2]``, and this factor multiplies ``DIAM_MEAN / diameter``. Only used
-        when ``cellpose_diam_mean > 0``, flow channels are present and augmentation is on
-        (``da=True``); validation/test apply the plain rescale with no jitter. ``0.0`` disables the
-        jitter. Default ``0.5`` matches Cellpose's rescale training path (range ``[0.75, 1.25]``).
-
-    resolution_norm_target : sequence of float, optional
-        Target ``(z, y, x)`` physical resolution (``DATA.RESOLUTION_NORM.TARGET_RESOLUTION``). When
-        set, each patch is rescaled in-plane by ``resolution / resolution_norm_target`` (last axis),
-        with ``resolution`` the per-file value read from ``DatasetFile.resolution``, so patches from
-        datasets of different physical resolution reach a common in-plane scale. ``None`` (default)
-        disables it. Like the Cellpose rescale, this is a domain normalization, not augmentation, so
-        it also applies on validation.
+        become ~``DIAM_MEAN`` pixels. ``0.0`` (default) disables the rescale. ``zoom`` multiplies it.
 
     img_type : str or list of str, optional
         How ``X`` is interpolated by any in-plane scale/rotation warp. Either "image" (default,
@@ -410,6 +419,8 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         zoom: bool = False,
         zoom_range: Tuple[float, float] = (0.8, 1.2),
         zoom_in_z: bool = False,
+        zoom_reference: Literal["native", "image"] = "native",
+        is_y_mask: bool = True,
         shift: bool = False,
         shift_range: Tuple[float, float] = (0.1, 0.2),
         affine_mode: Literal["constant", "edge", "symmetric", "reflect", "wrap"] = "constant",
@@ -479,6 +490,8 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         shape: Tuple[int, int, int] = (256, 256, 1),
         resolution: Tuple[int, ...] = (-1,),
         prob_map: Optional[NDArray | str] = None,
+        class_locations=None,
+        foreground_oversampling: Optional[Dict] = None,
         val: bool = False,
         n_classes: int = 1,
         ignore_index: Optional[int] = None,
@@ -494,13 +507,13 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         channel_extra_opts: Dict = {},
         instance_channel: Optional[int] = None,
         cellpose_diam_mean: float = 0.0,
-        cellpose_scale_range: float = 0.5,
-        resolution_norm_target: Optional[Sequence[float]] = None,
         img_type: Union[str, List[str]] = "image",
         random_crop_scale: Tuple[int, ...] = (1, 1),
         convert_to_rgb: bool = False,
         preprocess_f=None,
         preprocess_cfg=None,
+        balance_group_regex: Optional[str] = None,
+        balance_alpha: float = 1.0,
     ):
         """
         Initialize the PairBaseDataGenerator.
@@ -521,6 +534,8 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         self.convert_to_rgb = convert_to_rgb
         self.norm_module = norm_module.copy()
         self.random_crops_in_DA = random_crops_in_DA
+        self.class_locations = class_locations if random_crops_in_DA else None
+        self.foreground_oversampling = foreground_oversampling
         self.prob_map = None
         self.preprocess_f = preprocess_f
         self.preprocess_cfg = preprocess_cfg
@@ -565,9 +580,12 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         self.no_bin_channel_found = False
 
         # Instance-seg channel names + their extra opts: used to regenerate every geometry-derived
-        # ("no_bin"/"flow") channel from the augmented labels each batch (``heat_cols`` below indexes them).
+        # ("no_bin"/"flow") channel from the augmented labels each batch (``heat_cols`` below indexes them),
+        # and (with ``n_classes``) to expand the raw instance-label patch into this channel stack on the fly
+        # in ``load_sample`` -- set before the first ``load_sample`` call below, which needs them.
         self.data_channels = list(data_channels)
         self.channel_extra_opts = dict(channel_extra_opts)
+        self.n_classes = n_classes
         self.heat_cols: List[int] = []
         # Directional binary channels (affinities 'A') live in the mask group, not heat, but must also be
         # regenerated: list of (mask-group position, full-mask column).
@@ -581,14 +599,6 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         # on ``da``); DIAM_MEAN <= 0 disables it.
         self.cellpose_diam_mean = float(cellpose_diam_mean)
         self.do_cellpose_rescale = self.has_flow_channels and self.cellpose_diam_mean > 0
-        # Cellpose-style random scale jitter (CELLPOSE.SCALE_RANGE) applied on top of the diameter rescale
-        # during training only. See apply_transform for the sampling formula.
-        self.cellpose_scale_range = float(cellpose_scale_range)
-        # A domain normalization, not augmentation, so it also runs on validation.
-        self.resolution_norm_target = (
-            tuple(float(v) for v in resolution_norm_target) if resolution_norm_target else None
-        )
-        self.do_resolution_norm = self.resolution_norm_target is not None
         if isinstance(img_type, list) and len(img_type) != shape[-1]:
             raise ValueError(
                 f"'img_type' was given as a per-channel list of length {len(img_type)} but the "
@@ -596,13 +606,20 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
             )
         self.img_type = img_type
         self.shape = shape
-        # Padding mode of the affine augmentations, also used by ``load_sample``, so it must be set
-        # before the data analysis below. Cellpose flows pad with zeros (reflecting a flow field
+        # Padding mode of the affine augmentations and the "image" zoom, also used by ``load_sample``, so they
+        # must be set before the data analysis below. Cellpose flows pad with zeros (reflecting a flow field
         # fabricates border cells); Omnipose completes border cells by reflection, so reflect suits it.
         self.gradient_type = self.channel_extra_opts.get("Gv", {}).get("gradient_type", "cellpose")
         self.affine_mode = (
             "constant" if self.has_flow_channels and self.gradient_type == "cellpose" else affine_mode
         )
+        self.da = da
+        self.aug_prob = aug_prob
+        self.zoom = zoom
+        self.zoom_range = zoom_range
+        self.zoom_reference = zoom_reference
+        self.is_y_mask = is_y_mask
+        self.default_resolution_zyx = tuple(resolution)
 
         # X data analysis
         img, _ = self.load_sample(0, first_load=True)
@@ -679,11 +696,15 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
                     mpos = sum(1 for k in range(col) if per[k]["type"] not in ("no_bin", "flow"))
                     self.regen_mask_map.append((mpos, col))
 
-            # Tubed skeleton ('Sk') is binary (mask group) but must be recomputed from augmented labels —
-            # same regeneration path as affinities.
-            if "Sk" in self.data_channels:
-                offsets = channel_physical_offsets(self.data_channels, self.channel_extra_opts)
-                col = offsets["Sk"]
+            # Other mask-group channels to regenerate (e.g. skeleton 'P')
+            regen_chs = [
+                ch for ch in self.data_channels
+                if ch not in ("A", "I") and instance_channel_needs_regen(ch, self.channel_extra_opts)
+            ]
+            for ch in regen_chs:
+                col = channel_physical_offsets(self.data_channels, self.channel_extra_opts)[ch]
+                if per[col]["type"] in ("no_bin", "flow"):
+                    continue
                 mpos = sum(1 for k in range(col) if per[k]["type"] not in ("no_bin", "flow"))
                 self.regen_mask_map.append((mpos, col))
 
@@ -718,9 +739,6 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
             )
         self.resolution = resolution
         self.o_indexes = np.arange(self.length)
-        self.n_classes = n_classes
-        self.da = da
-        self.aug_prob = aug_prob
         self.cutout = cutout
         self.cout_nb_iterations = cout_nb_iterations
         self.cout_size = cout_size
@@ -770,15 +788,13 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         self.rand_rot = rand_rot
         self.rnd_rot_range = rnd_rot_range
         self.rotation90 = rotation90
-        self.zoom = zoom
-        self.zoom_range = zoom_range
         self.zoom_in_z = zoom_in_z
 
         # Extra size to extract so a later zoom-out / rotation samples real content instead of padding
         # (see geom_aug_load_shape). Folds in the largest-cell diameter downscale (DIAM_MEAN /
         # max_diameter), so it also applies when only the Cellpose rescale is active (validation, ``da`` off).
         self.aug_load_inc = tuple([0] * self.ndim)
-        if da or self.do_cellpose_rescale or self.do_resolution_norm:
+        if da or self.do_cellpose_rescale:
             extra_downscale = 1.0
             if self.do_cellpose_rescale:
                 diams = [
@@ -787,17 +803,10 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
                 diams = [float(d) for d in diams if d and float(d) > 0]
                 if diams:
                     extra_downscale = self.cellpose_diam_mean / max(diams)
-            if self.do_resolution_norm:
-                resolutions = [
-                    getattr(f, "resolution", None) for f in getattr(self.X, "dataset_info", [])
-                ]
-                resolutions = [float(r[-1]) for r in resolutions if r]
-                if resolutions:
-                    extra_downscale *= min(resolutions) / self.resolution_norm_target[-1]
             self.aug_load_inc = geom_aug_load_shape(
                 tuple(self.shape[: self.ndim]),
                 self.ndim,
-                self.zoom,
+                self.zoom and self.zoom_reference == "native",
                 self.zoom_range,
                 self.rand_rot,
                 zoom_in_z=self.zoom_in_z,
@@ -948,6 +957,28 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
 
         self.indexes = self.o_indexes.copy()
 
+        self.balance_cum_weights = None
+        if balance_group_regex is not None and not val:
+            self.balance_cum_weights = self.group_balanced_cum_weights(balance_group_regex, balance_alpha)
+
+    def group_balanced_cum_weights(self, regex: str, alpha: float) -> List[float]:
+        """Cumulative sampling weights making P(group) proportional to (its number of images)**alpha."""
+        pattern = re.compile(regex)
+        groups, units = [], []
+        for s in self.X.sample_list:
+            m = pattern.search(os.path.basename(self.X.dataset_info[s.fid].path))
+            groups.append(m.group(1) if m else "")
+            gt_id = s.get_gt_associated_id()
+            # An image is its GT when several raws share one, else the raw file itself
+            units.append(gt_id if gt_id is not None else s.fid)
+        unit_size = Counter(units)
+        group_units = defaultdict(set)
+        for g, u in zip(groups, units):
+            group_units[g].add(u)
+        weights = [len(group_units[g]) ** (alpha - 1) / unit_size[u] for g, u in zip(groups, units)]
+        print(f"Balancing training samples across {len(group_units)} groups (alpha={alpha})")
+        return list(itertools.accumulate(weights))
+
     @abstractmethod
     def save_aug_samples(
         self,
@@ -994,8 +1025,38 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         """Define the number of samples per epoch."""
         return self.length
 
+    def _random_patch_coords(self, file_info, size: Tuple[int, ...]) -> PatchCoords:
+        """
+        Random ``(z, y, x)`` patch of ``size`` within a Zarr/H5 file.
+
+        Parameters
+        ----------
+        file_info : DatasetFile
+            Dataset entry of the file (``shape`` and ``get_input_axes()``).
+
+        size : tuple of int
+            Spatial patch size, ``(z, y, x)``.
+
+        Returns
+        -------
+        coords : PatchCoords
+            Coordinates of the patch.
+        """
+        if self.ndim != 3:
+            raise ValueError("Random patches from Zarr/H5 files are only supported in 3D")
+        axes = file_info.get_input_axes()
+        starts = []
+        for ax, s in zip("ZYX", size):
+            dim = int(file_info.shape[axes.index(ax)])
+            starts.append(random.randint(0, max(0, dim - int(s))))
+        return PatchCoords(
+            z_start=starts[0], z_end=starts[0] + int(size[0]),
+            y_start=starts[1], y_end=starts[1] + int(size[1]),
+            x_start=starts[2], x_end=starts[2] + int(size[2]),
+        )
+
     def load_sample(
-        self, _idx: int, first_load: bool = False, geom_enlarge: bool = False
+        self, _idx: int, first_load: bool = False, geom_enlarge: bool = False, force_foreground: bool = False
     ) -> Tuple[NDArray, NDArray]:
         """
         Load one data sample given its corresponding index.
@@ -1007,6 +1068,9 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
 
         first_load : bool, optional
             Whether its the first time a sample is loaded to prevent normalizing it.
+
+        force_foreground : bool, optional
+            Centre the patch on a voxel of a class of the image (see ``class_locations``). Only with random patches.
 
         geom_enlarge : bool, optional
             Whether to extract a patch larger than the network input so a later zoom-out / rotation
@@ -1031,9 +1095,13 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         enlarge = (
             geom_enlarge
             and (not first_load)
-            and (self.da or self.do_cellpose_rescale or self.do_resolution_norm)
+            and (self.da or self.do_cellpose_rescale)
             and any(self.aug_load_inc)
         )
+
+        # Zarr/H5 random patch (EXTRACT_RANDOM_PATCH): drawn for X, reused for Y
+        rand_coords = None
+        crop_spatial = self.aug_load_spatial if enlarge else self.shape[: self.ndim]
 
         # X data
         if sample.img_is_loaded():
@@ -1063,8 +1131,10 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
             else:
                 coords = sample.coords
                 data_axes_order = self.X.dataset_info[sample.fid].get_input_axes()
-                assert coords is not None and data_axes_order is not None
-                if enlarge:
+                assert data_axes_order is not None
+                if coords is None:
+                    coords = rand_coords = self._random_patch_coords(self.X.dataset_info[sample.fid], crop_spatial)
+                elif enlarge:
                     # Lazy Zarr/H5 reads clamp over-range stops, so a large sentinel extent is safe.
                     coords = enlarge_coords(coords, self.aug_load_inc, (1 << 62,) * 3, is_3d=(self.ndim == 3))
                 img = extract_patch_from_efficient_file(img, coords, data_axes_order=data_axes_order)
@@ -1085,6 +1155,7 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
                 self.Y.dataset_info[msample.fid].path,
                 is_3d=(self.ndim == 3),
             )
+            mask = pad_to_shape(mask, self.shape, verbose=False, mode=self.affine_mode)
             # Extract the sample within the image
             if msample.coords:
                 coords = (
@@ -1109,7 +1180,7 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
                     # Apply preprocessing
                     if self.preprocess_f:
                         mask = self.preprocess_f(
-                            self.preprocess_cfg, y_data=[mask], is_2d=(self.ndim == 2), is_y_mask=True
+                            self.preprocess_cfg, y_data=[mask], is_2d=(self.ndim == 2), is_y_mask=self.is_y_mask
                         )[0]
 
                     mask = pad_to_shape(mask, self.shape, verbose=False, mode=self.affine_mode)
@@ -1124,8 +1195,14 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
                 else:
                     coords = msample.coords
                     data_axes_order = self.Y.dataset_info[msample.fid].get_input_axes()
-                    assert coords is not None and data_axes_order is not None
-                    if enlarge:
+                    assert data_axes_order is not None
+                    if coords is None:
+                        if rand_coords is None:
+                            raise ValueError(
+                                "Random patches from a Zarr/H5 GT file need the raw image to be a Zarr/H5 file too"
+                            )
+                        coords = rand_coords
+                    elif enlarge:
                         # Lazy Zarr/H5 reads clamp over-range stops, so a large sentinel extent is safe.
                         coords = enlarge_coords(coords, self.aug_load_inc, (1 << 62,) * 3, is_3d=(self.ndim == 3))
                     mask = extract_patch_from_efficient_file(
@@ -1137,15 +1214,19 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
                     # Apply preprocessing after extract sample
                     if self.preprocess_f:
                         mask = self.preprocess_f(
-                            self.preprocess_cfg, y_data=[mask], is_2d=(self.ndim == 2), is_y_mask=True
+                            self.preprocess_cfg, y_data=[mask], is_2d=(self.ndim == 2), is_y_mask=self.is_y_mask
                         )[0]
 
                     if self.Y.dataset_info[msample.fid].is_parallel():
                         if mask_file and isinstance(mask_file, h5py.File):
                             mask_file.close()
 
+        if rand_coords is not None:
+            img = pad_to_shape(img, tuple(crop_spatial) + (img.shape[-1],), verbose=False, mode=self.affine_mode)
+            mask = pad_to_shape(mask, tuple(crop_spatial) + (mask.shape[-1],), verbose=False, mode=self.affine_mode)
+
         # Apply random crops if it is selected
-        if sample.coords is None:
+        if sample.coords is None and rand_coords is None:
             # Capture probability map
             if self.prob_map is not None:
                 # The list may hold file paths (directory-based prob maps) or raw ndarrays
@@ -1158,16 +1239,75 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
             else:
                 img_prob = None
 
+            # "image" zoom: resize the whole image so the crop below covers a random fraction of its area
+            if (
+                not first_load
+                and self.zoom
+                and self.zoom_reference == "image"
+                and img_prob is None
+                and self._roll("zoom")
+            ):
+                side_scale = random.uniform(*self.zoom_range) ** 0.5
+                resized_spatial = tuple(
+                    max(self.shape[i], int(round(self.shape[i] / side_scale))) for i in range(self.ndim)
+                )
+                img = resize_images([img], output_shape=resized_spatial, order=1, anti_aliasing=True)[0]
+                mask = resize_images([mask], output_shape=resized_spatial, order=0 if self.is_y_mask else 1, anti_aliasing=not self.is_y_mask)[0]
+
             # Crop a bigger window when enlarging; bounded by the image, apply_transform crops it back.
             crop_spatial = self.aug_load_spatial if enlarge else self.shape[: self.ndim]
+            center = None
+            if force_foreground and self.class_locations is not None and not first_load:
+                rng = np.random.default_rng(np.random.randint(0, 2**31 - 1))  # follows the (seeded) global state
+                center = pick_center(
+                    self.class_locations.get(idx), rng, self.foreground_oversampling.get("balance_objects", False)
+                )
+                if center is not None:
+                    center = shift_center(
+                        center, self.shape[: self.ndim], self.foreground_oversampling.get("center_jitter", 0), rng
+                    )
             img, mask = self.random_crop_func(  # type: ignore
                 img,
                 mask,
                 crop_spatial,
                 self.crop_from_origin,
                 img_prob=img_prob,
+                center=center,
                 scale=self.random_crop_scale,
             )
+
+        # Instance-seg / membrane-repair: expand the raw single-channel instance-label patch (plus an
+        # optional second classification channel) into the full training-target channel stack, on the
+        # already-cropped, patch-sized array. Never cached to disk: apply_transform's regeneration step
+        # (see below) recomputes this from scratch from the (possibly warped) 'I' channel on every call
+        # anyway whenever any geometry-derived channel is configured, so persisting it offline saved
+        # nothing there; for purely-binary channel sets (no regeneration ever fires) this now runs once
+        # per access instead of once ever, which is the accepted trade-off for never touching disk.
+        if self.data_channels:
+            if self.n_classes > 2:
+                if mask.shape[-1] != 2:
+                    raise ValueError(
+                        "In instance segmentation, when 'DATA.N_CLASSES' are more than 2 labels need to have two "
+                        "channels, e.g. (256,256,2), containing the instance segmentation map (first channel) and "
+                        "classification map (second channel). Got mask with shape {}".format(mask.shape)
+                    )
+                class_channel = np.expand_dims(mask[..., 1].copy(), -1)
+                mask = np.expand_dims(mask[..., 0], -1)
+            elif mask.shape[-1] != 1:
+                raise ValueError(
+                    "Expected instance segmentation GT images to have a single channel containing the instance "
+                    "labels, but got a mask with shape {} ({} channels).".format(mask.shape, mask.shape[-1])
+                )
+            labels_into_channels_kwargs = {}
+            if self.ndim == 3:  # labels_into_channels's 'A' branch always expects a (z, y, x) triple
+                labels_into_channels_kwargs["resolution"] = (
+                    getattr(self.X.dataset_info[sample.fid], "resolution", None) or self.default_resolution_zyx
+                )
+            mask = labels_into_channels(
+                mask, mode=self.data_channels, channel_extra_opts=self.channel_extra_opts, **labels_into_channels_kwargs
+            )
+            if self.n_classes > 2:
+                mask = np.concatenate([mask, class_channel], axis=-1)
 
         if not first_load:
             xnorm_info = self.X.dataset_info[sample.fid].norm_info
@@ -1229,32 +1369,12 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
             return 1.0
         return self.cellpose_diam_mean / float(diameter)
 
-    def resolution_norm_factor(self, index: int) -> float:
-        """
-        Compute the per-sample in-plane resolution normalization factor for the sample at ``index``.
-
-        The factor is ``resolution / resolution_norm_target`` (last axis, X; Y is assumed to share
-        the same physical spacing), with ``resolution`` read from the raw ``DatasetFile.resolution``.
-        Returns ``1.0`` when normalization is disabled or the file's resolution is unknown.
-
-        Parameters
-        ----------
-        index : int
-            Sample index.
-
-        Returns
-        -------
-        float
-            In-plane resolution normalization factor to feed to :func:`apply_transform`.
-        """
-        if not self.do_resolution_norm:
-            return 1.0
+    def resolution_for_affinities(self, index: int) -> Tuple[float, ...]:
+        """Per-sample ``(z, y, x)`` resolution for 'A'-channel generation (units='physical_nm')."""
         idx = index % self.real_length
         msample = self.X.sample_list[idx]
         resolution = getattr(self.X.dataset_info[msample.fid], "resolution", None)
-        if resolution is None:
-            return 1.0
-        return float(resolution[-1]) / float(self.resolution_norm_target[-1])
+        return resolution if resolution is not None else self.default_resolution_zyx
 
     def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
         """
@@ -1277,20 +1397,30 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         # (like Cellpose reseeding to 42) and the val loss doesn't jitter with crop luck. Training keeps
         # fresh randomness. The global RNG state is restored before returning so fixed seeds don't leak
         # into training when SYSTEM.NUM_WORKERS=0 (shared process).
+        # Foreground oversampling: whether this patch is centred on the foreground. Given by the batch sampler (it
+        # depends on the position in the batch), or drawn here (seeded per index for validation, see below)
+        force_foreground = None
+        if isinstance(index, (tuple, list)):
+            index, force_foreground = int(index[0]), bool(index[1])
         _rng_state = None
         if self.val:
             _seed = (int(self.seed) + index) % (2**31 - 1)
             _rng_state = (np.random.get_state(), random.getstate())
             random.seed(_seed)
             np.random.seed(_seed)
+        elif self.balance_cum_weights is not None:
+            index = random.choices(range(self.real_length), cum_weights=self.balance_cum_weights)[0]
+
+        if force_foreground is None and self.class_locations is not None and self.foreground_oversampling:
+            force_foreground = np.random.uniform() < self.foreground_oversampling["percent"]
 
         # Enlarge the extraction here; apply_transform warps and crops it back to the network size.
-        img, mask = self.load_sample(index, geom_enlarge=True)
+        img, mask = self.load_sample(index, geom_enlarge=True, force_foreground=bool(force_foreground))
 
         # Apply transformations. Validation enters here too for the Cellpose rescale: with ``da`` off
         # every augmentation roll returns False (see ``_roll``), so only the rescale, crop-back and flow
         # regeneration run.
-        if self.da or self.do_cellpose_rescale or self.do_resolution_norm:
+        if self.da or self.do_cellpose_rescale:
             e_img, e_mask = None, None
             if self.da and self.cutmix:
                 extra_img = np.random.randint(0, self.length - 1) if self.length > 2 else 0
@@ -1300,7 +1430,7 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
             img, mask = self.apply_transform(
                 img, mask, e_im=e_img, e_mask=e_mask,
                 diam_factor=self.cellpose_diam_factor(index),
-                resolution_norm_factor=self.resolution_norm_factor(index),
+                sample_resolution=self.resolution_for_affinities(index),
             )
 
         # Drop the instance channel: it only feeds the flow regeneration and must not reach the model.
@@ -1361,7 +1491,7 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         e_im: Optional[NDArray],
         e_mask: Optional[NDArray],
         diam_factor: float = 1.0,
-        resolution_norm_factor: float = 1.0,
+        sample_resolution: Optional[Tuple[float, ...]] = None,
     ) -> Tuple[NDArray, NDArray]:
         """
         Transform the input image and its mask at the same time with one of the selected choices based on a probability.
@@ -1385,11 +1515,6 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         diam_factor : float, optional
             Per-sample in-plane diameter normalization factor (``DIAM_MEAN / diameter``) folded into
             the zoom so cells reach ~``DIAM_MEAN`` pixels. ``1.0`` (default) disables it.
-
-        resolution_norm_factor : float, optional
-            Per-sample in-plane resolution normalization factor (``resolution / resolution_norm_target``)
-            folded into the zoom so patches from different datasets reach a common physical scale.
-            ``1.0`` (default) disables it.
 
         Returns
         -------
@@ -1437,32 +1562,11 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
         # normalization (diam_factor = DIAM_MEAN / diameter, in-plane) is applied whenever needed, even
         # when no augmentation roll fires.
         do_diam_rescale = self.do_cellpose_rescale and diam_factor > 0 and abs(diam_factor - 1.0) > 1e-3
-        do_resolution_rescale = (
-            self.do_resolution_norm and resolution_norm_factor > 0 and abs(resolution_norm_factor - 1.0) > 1e-3
-        )
-        # Cellpose-style random scale jitter around the diameter rescale, applied during training only
-        # (da=True). It provides the scale randomization for the Cellpose approach on its own, so the
-        # general 'zoom' augmentation is not additionally sampled when it is active.
-        apply_cellpose_jitter = self.do_cellpose_rescale and self.da and self.cellpose_scale_range > 0
-        apply_zoom = (not apply_cellpose_jitter) and self.zoom and self._roll("zoom")
+        apply_zoom = self.zoom and self.zoom_reference == "native" and self._roll("zoom")
         apply_rand_rot = self.rand_rot and self._roll("rand_rot")
         apply_rot90 = self.rotation90 and self._roll("rotation90")
-        if (
-            apply_cellpose_jitter
-            or apply_zoom
-            or apply_rand_rot
-            or apply_rot90
-            or do_diam_rescale
-            or do_resolution_rescale
-        ):
-            if apply_cellpose_jitter:
-                # Cellpose sampling: scale = (1 - scale_range/2) + scale_range * U[0, 1)
-                # (cellpose/transforms.py:random_rotate_and_resize).
-                scale = (1.0 - self.cellpose_scale_range / 2.0) + self.cellpose_scale_range * random.random()
-            elif apply_zoom:
-                scale = random.uniform(self.zoom_range[0], self.zoom_range[1])
-            else:
-                scale = 1.0
+        if apply_zoom or apply_rand_rot or apply_rot90 or do_diam_rescale:
+            scale = random.uniform(self.zoom_range[0], self.zoom_range[1]) if apply_zoom else 1.0
             angle = 0.0
             if apply_rand_rot:
                 angle += random.uniform(float(self.rnd_rot_range[0]), float(self.rnd_rot_range[1]))
@@ -1472,7 +1576,7 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
                 image,
                 mask=mask,
                 heat=heat,
-                scale_xy=scale * diam_factor * resolution_norm_factor,
+                scale_xy=scale * diam_factor,
                 scale_z=scale if self.zoom_in_z else 1.0,
                 angle=angle,
                 mode=self.affine_mode,
@@ -1606,7 +1710,8 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
                 alpha=self.e_alpha,
                 sigma=self.e_sigma,
                 mask_type=self.norm_module["target_type"],
-                mode=self.e_mode
+                mode=self.e_mode,
+                img_type=self.img_type,
             ) # type: ignore
 
         if self.shear and self._roll("shear"):
@@ -1669,8 +1774,11 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
             and (self.heat_cols or self.regen_mask_map)
         ):
             labels_aug = np.expand_dims(mask[..., self.instance_mask_pos].astype(np.int32), -1)
+            regen_kwargs = {}
+            if self.ndim == 3:  # labels_into_channels's 'A' branch always expects a (z, y, x) triple
+                regen_kwargs["resolution"] = sample_resolution if sample_resolution is not None else self.default_resolution_zyx
             regen = labels_into_channels(
-                labels_aug, mode=self.data_channels, channel_extra_opts=self.channel_extra_opts,
+                labels_aug, mode=self.data_channels, channel_extra_opts=self.channel_extra_opts, **regen_kwargs
             )
             if heat is not None and self.heat_cols:
                 heat[...] = regen[..., self.heat_cols]
@@ -1865,7 +1973,7 @@ class PairBaseDataGenerator(Dataset, metaclass=ABCMeta):
                     e_im=e_img,
                     e_mask=e_mask,
                     diam_factor=self.cellpose_diam_factor(pos),
-                    resolution_norm_factor=self.resolution_norm_factor(pos),
+                    sample_resolution=self.resolution_for_affinities(pos),
                 )
 
             if self.n2v and not self.val:

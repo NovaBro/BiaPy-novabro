@@ -6,9 +6,11 @@ from typing import List, Tuple, Dict, Any, Callable, Optional
 from numpy.typing import NDArray
 
 from biapy.data.data_manipulation import load_img_data, sample_satisfy_conds, pad_to_shape
-from biapy.data.data_3D_manipulation import looks_like_hdf5, looks_like_precomputed
+from biapy.data.data_3D_manipulation import is_chunked
 from biapy.data.dataset import BiaPyDataset, DataSample
 from biapy.data.norm import normalize_image, normalize_mask, update_mask_norm_info
+from biapy.data.pre_processing import labels_into_channels
+from biapy.data.ome_zarr import resolve_axes
 
 
 class test_pair_data_generator(Dataset):
@@ -32,7 +34,7 @@ class test_pair_data_generator(Dataset):
     test_by_chunks : bool, optional
         Tell the generator that the data is going to be read by chunks and by H5/Zarr files.
 
-    provide_Y: bool, optional
+    provide_Y : bool, optional
         Whether to return ground truth or not.
 
     seed : int, optional
@@ -40,6 +42,22 @@ class test_pair_data_generator(Dataset):
 
     instance_problem : bool, optional
         To not divide the labels if being in an instance segmenation problem.
+
+    data_channels : list, optional
+        Instance-seg/membrane-repair channel names (``PROBLEM.INSTANCE_SEG.DATA_CHANNELS`` or
+        ``PROBLEM.INSTANCE_SEG.DATA_CHANNELS``). When non-empty, the raw
+        single-channel instance-label GT is expanded into this channel stack in memory (never cached
+        to disk), exactly as the train/val generator does. Empty (default) for non-instance workflows
+        and for the 'synapses' instance type, which stays on the offline-cache path.
+
+    channel_extra_opts : dict, optional
+        Per-channel options used to build ``data_channels`` (``DATA_CHANNELS_EXTRA_OPTS[0]``).
+
+    resolution : tuple of int/float, optional
+        Fallback ``(z, y, x)`` physical resolution used for 'A'-channel generation
+        (``units == 'physical_nm'``) when a sample has no per-file resolution attached (see
+        ``biapy.data.pre_processing.set_test_file_resolutions``). Falls back to ``(1, 1, 1)`` when not
+        a length-3 tuple.
 
     convert_to_rgb : bool, optional
         Whether to convert images into 3-channel, i.e. RGB, by using the information of the first channel.
@@ -50,7 +68,8 @@ class test_pair_data_generator(Dataset):
         conditions can be like this: ``[['A'], ['B','C']]``. Then, if the sample satisfies the first list of conditions, only 'A'
         in this first case (from ['A'] list), or satisfy 'B' and 'C' (from ['B','C'] list) it will be removed. In each sublist all the
         conditions must be satisfied. Available properties are: [``'foreground'``, ``'mean'``, ``'min'``, ``'max'``].
-        Each property descrition:
+        Each property description:
+
           * ``'foreground'`` is defined as the mask foreground percentage.
           * ``'mean'`` is defined as the mean value.
           * ``'min'`` is defined as the min value.
@@ -75,12 +94,27 @@ class test_pair_data_generator(Dataset):
     reflect_to_complete_shape : bool, optional
         Whether to reshape the dimensions that does not satisfy the patch shape selected by padding it with reflect.
 
+    complete_shape_mode : str, optional
+        Padding of ``reflect_to_complete_shape``: "reflect" or "zeros" (Cellpose flows).
+
     n_classes : int, optional
         Number of classes to predict.
 
     ignore_index : int, optional
         Value to ignore in the loss/metrics. In this generator is not used but added for compatibility
         with ``PairBaseDataGenerator``.
+
+    keep_native_y : bool, optional
+        Whether to skip resizing and padding Y when ``preprocess_data`` is set.
+
+    img_axes : str, optional
+        Axes of the images read by chunks (``DATA.TEST.INPUT_IMG_AXES_ORDER``), unless they are OME-Zarr images.
+
+    mask_axes : str, optional
+        Axes of the masks read by chunks (``DATA.TEST.INPUT_MASK_AXES_ORDER``), unless they are OME-Zarr images.
+
+    use_ome_metadata : bool, optional
+        Whether to take the axes of OME-Zarr images from their metadata (``not DATA.OME_ZARR.IGNORE_METADATA``).
     """
 
     def __init__(
@@ -94,6 +128,9 @@ class test_pair_data_generator(Dataset):
         seed: int = 42,
         instance_problem: bool = False,
         instance_channel: Optional[int] = None,
+        data_channels: List = [],
+        channel_extra_opts: Dict = {},
+        resolution: Tuple[int | float, ...] = (-1,),
         convert_to_rgb: bool = False,
         filter_props: List[List[str]] = [],
         filter_vals: Optional[List[List[float | int]]] = None,
@@ -102,8 +139,14 @@ class test_pair_data_generator(Dataset):
         preprocess_cfg: Optional[Dict] = None,
         data_shape: Tuple[int, ...] = (256, 256, 1),
         reflect_to_complete_shape: bool = True,
+        complete_shape_mode: str = "reflect",
         n_classes: int = 1,
         ignore_index: Optional[int]=None,
+        is_y_mask: bool = True,
+        keep_native_y: bool = False,
+        img_axes: str = "TZCYX",
+        mask_axes: str = "TZCYX",
+        use_ome_metadata: bool = True,
     ):
         if preprocess_data and preprocess_cfg is None:
             raise ValueError("'preprocess_cfg' must be set when 'preprocess_data' is provided")
@@ -111,6 +154,9 @@ class test_pair_data_generator(Dataset):
         self.X = X
         self.Y = Y
         self.test_by_chunks = test_by_chunks
+        self.img_axes = img_axes
+        self.mask_axes = mask_axes
+        self.use_ome_metadata = use_ome_metadata
         self.provide_Y = provide_Y
         self.convert_to_rgb = convert_to_rgb
         self.norm_module = norm_module
@@ -121,6 +167,7 @@ class test_pair_data_generator(Dataset):
         self.preprocess_data = preprocess_data
         self.preprocess_cfg = preprocess_cfg
         self.reflect_to_complete_shape = reflect_to_complete_shape
+        self.complete_shape_mode = "constant" if complete_shape_mode == "zeros" else complete_shape_mode
         self.data_shape = data_shape
         self.seed = seed
         self.ndim = ndim
@@ -129,8 +176,14 @@ class test_pair_data_generator(Dataset):
         # let the train generator regenerate the flows from the augmented labels, so it is dropped here
         # before the GT is used for the model/metrics.
         self.instance_channel = instance_channel
+        self.data_channels = list(data_channels)
+        self.channel_extra_opts = dict(channel_extra_opts)
+        self.default_resolution_zyx = tuple(resolution) if len(resolution) == 3 else (1, 1, 1)
         self.n_classes = n_classes
         self.ignore_index = ignore_index
+        self.is_y_mask = is_y_mask
+        # Only applies when X is resized.
+        self.keep_native_y = keep_native_y and preprocess_data is not None
 
         # As in test entire images are processed one by one X.sample_list and X.dataset_info must match in length. If not
         # means that validation data is being used as test, so we need to clean the sample_list.
@@ -159,6 +212,11 @@ class test_pair_data_generator(Dataset):
                 instance_problem=instance_problem,
                 apply_norm=False
             )
+
+    def resolution_for_affinities(self, sample: DataSample) -> Tuple[int | float, ...]:
+        """Per-sample ``(z, y, x)`` resolution for 'A'-channel generation (units='physical_nm')."""
+        resolution = getattr(self.X.dataset_info[sample.fid], "resolution", None)
+        return resolution if resolution is not None else self.default_resolution_zyx
 
     def _mask_fits_uint8(self) -> bool:
         """Whether every ground-truth channel holds integer-like values, i.e. survives a uint8 cast."""
@@ -189,7 +247,7 @@ class test_pair_data_generator(Dataset):
             Image read. E.g. ``(1, z, y, x, channels)`` for 3D or ``(1, y, x, channels)`` for 2D. 
             If by chunks is being used, the shape will be the loaded data as it is.
 
-        mask 4D/5D ndarray array
+        mask : 4D/5D ndarray array
             Mask read. E.g. ``(1, z, y, x, channels)`` for 3D or ``(1, y, x, channels)`` for 2D.
             If by chunks is being used, the shape will be the loaded data as it is.
 
@@ -198,6 +256,7 @@ class test_pair_data_generator(Dataset):
 
         sample_extra_info : dict
             Extra information of the loaded sample. Contains the following keys:
+
             * ``"gt_associated_id"``, int (optional): position of associated ground truth of the sample within its list. Present if the
               user selected ``PROBLEM.IMAGE_TO_IMAGE.MULTIPLE_RAW_ONE_TARGET_LOADER`` to be ``True``.
             * ``"discard"``, bool (optional): whether the sample should be discarded or not. Present if ``filter_props``,``filter_vals``
@@ -226,17 +285,19 @@ class test_pair_data_generator(Dataset):
                 load_meta=True,
             )
 
-        if (
-            looks_like_hdf5(self.X.dataset_info[sample.fid].path)
-            or looks_like_precomputed(self.X.dataset_info[sample.fid].path)
-            or any(self.X.dataset_info[sample.fid].path.endswith(x) for x in [".zarr", ".n5"])
-        ):
+        if is_chunked(self.X.dataset_info[sample.fid].path):
             if not self.test_by_chunks:
                 raise ValueError(
                     "If you are using Zarr images please set 'TEST.BY_CHUNKS.ENABLE' and configure " "its options."
                 )
             if img_file and isinstance(img_file, h5py.File):
                 sample_extra_info["img_file_to_close"] = img_file
+            sample_extra_info["X_axes"], sample_extra_info["X_ome"] = resolve_axes(
+                self.X.dataset_info[sample.fid].path,
+                self.img_axes,
+                data_path=sample.get_path_in_zarr() or "",
+                use_metadata=self.use_ome_metadata,
+            )
 
         if img_meta is not None:
             sample_extra_info["img_meta"] = img_meta
@@ -263,6 +324,46 @@ class test_pair_data_generator(Dataset):
                     )
                     if mask_file and isinstance(mask_file, h5py.File):
                         sample_extra_info["mask_file_to_close"] = mask_file
+                    if self.test_by_chunks:
+                        sample_extra_info["Y_axes"], _ = resolve_axes(
+                            self.Y.dataset_info[msample.fid].path,
+                            self.mask_axes,
+                            data_path=(msample.get_path_in_zarr() or "") if not self.instance_problem else "",
+                            use_metadata=self.use_ome_metadata,
+                        )
+
+            # Instance-seg / membrane-repair: expand the raw single-channel instance-label GT into the
+            # full target channel stack in memory (never cached to disk) -- see the equivalent step in
+            # PairBaseDataGenerator.load_sample. No augmentation runs at test time, so this only needs
+            # to happen once per sample, not per access. Not by chunks, where the GT is kept as loaded.
+            if self.data_channels and mask is not None and not self.test_by_chunks:
+                mask = np.array(mask)
+                if self.n_classes > 2:
+                    if mask.shape[-1] != 2:
+                        raise ValueError(
+                            "In instance segmentation, when 'DATA.N_CLASSES' are more than 2 labels need to have "
+                            "two channels, e.g. (256,256,2), containing the instance segmentation map (first "
+                            "channel) and classification map (second channel). Got mask with shape {}".format(
+                                mask.shape
+                            )
+                        )
+                    class_channel = np.expand_dims(mask[..., 1].copy(), -1)
+                    mask = np.expand_dims(mask[..., 0], -1)
+                elif mask.shape[-1] != 1:
+                    raise ValueError(
+                        "Expected instance segmentation GT images to have a single channel containing the "
+                        "instance labels, but got a mask with shape {} ({} channels).".format(
+                            mask.shape, mask.shape[-1]
+                        )
+                    )
+                mask = labels_into_channels(
+                    mask,
+                    mode=self.data_channels,
+                    channel_extra_opts=self.channel_extra_opts,
+                    resolution=self.resolution_for_affinities(sample),
+                )
+                if self.n_classes > 2:
+                    mask = np.concatenate([mask, class_channel], axis=-1)
 
         if not self.test_by_chunks:
             # Skip processing image
@@ -279,6 +380,9 @@ class test_pair_data_generator(Dataset):
                 )
             sample_extra_info["discard"] = discard
 
+            # With zero filling the zeros stand for the normalized background (as Cellpose): normalize the image
+            # itself, before completing its shape
+            normalized = False
             if not discard:
                 # Preprocess test data
                 if self.preprocess_data:
@@ -288,39 +392,40 @@ class test_pair_data_generator(Dataset):
                         x_data=[img],
                         is_2d=(self.ndim == 2),
                     )[0]
-                    if self.provide_Y:
+                    if self.provide_Y and not self.keep_native_y:
                         mask = self.preprocess_data(
                             self.preprocess_cfg,
                             y_data=[mask],
                             is_2d=(self.ndim == 2),
-                            is_y_mask=True,
+                            is_y_mask=self.is_y_mask,
                         )[0]
 
                 # Reflect data to complete the needed shape
                 if self.reflect_to_complete_shape:
                     reflected_orig_shape = img.shape
+                    if self.complete_shape_mode == "constant" and not first_load:
+                        img, norm_extra_info = self._normalize_x(img, sample)
+                        normalized = True
                     img = pad_to_shape(
                         img,
                         self.data_shape,
                         verbose=True,
+                        mode=self.complete_shape_mode,
                     )
-                    if self.provide_Y:
+                    if self.provide_Y and not self.keep_native_y:
                         assert mask is not None
                         mask = pad_to_shape(
                             mask,
                             self.data_shape,
                             verbose=True,
+                            mode=self.complete_shape_mode,
                         )
                     sample_extra_info["reflected_orig_shape"] = reflected_orig_shape
 
             if not first_load:
                 # Normalization
-                img = np.array(img)
-                xnorm_info = self.X.dataset_info[sample.fid].norm_info
-                if xnorm_info is None:
-                    xnorm_info = self.norm_module
-                img, norm_extra_info = normalize_image(img, norm_module=xnorm_info)
-                assert isinstance(img, np.ndarray)
+                if not normalized:
+                    img, norm_extra_info = self._normalize_x(img, sample)
                 if self.provide_Y:
                     mask = np.array(mask)
                     mask, _ = normalize_mask(mask, norm_module=self.mask_norm, is_training=False)
@@ -357,6 +462,15 @@ class test_pair_data_generator(Dataset):
                 
         return img, mask, sample, msample, sample_extra_info, norm_extra_info
 
+    def _normalize_x(self, img: NDArray, sample) -> Tuple[NDArray, Dict]:
+        """Normalize a test image with its own normalization info (or the generator's)."""
+        xnorm_info = self.X.dataset_info[sample.fid].norm_info
+        if xnorm_info is None:
+            xnorm_info = self.norm_module
+        img, norm_extra_info = normalize_image(np.array(img), norm_module=xnorm_info)
+        assert isinstance(img, np.ndarray)
+        return img, norm_extra_info
+
     def __len__(self) -> int:
         """Defines the length of the generator"""
         return self.len
@@ -374,6 +488,7 @@ class test_pair_data_generator(Dataset):
         -------
         dict : dict
             Test sample containing:
+
             * ``"X"``, ndarray: X data. It is a ndarrray of  ``(y, x, channels)`` in ``2D`` and ``(z, y, x, channels)`` in ``3D``.
             * ``"X_norm"``, dict: X element normalization steps.
             * ``"Y"``, ndarray: Y data. It is a ndarrray of  ``(y, x, channels)`` in ``2D`` and ``(z, y, x, channels)`` in ``3D``.
@@ -384,7 +499,7 @@ class test_pair_data_generator(Dataset):
             * ``"gt_associated_id"``, int (optional): position of associated ground truth of the sample within its list. Present if the
               user selected ``PROBLEM.IMAGE_TO_IMAGE.MULTIPLE_RAW_ONE_TARGET_LOADER`` to be ``True``.
             * ``"discard"``, bool (optional): whether the sample should be discarded or not. Present if ``filter_props``,``filter_vals`` and
-            ``filter_signs`` were provided.
+             ``filter_signs`` were provided.
             * ``"reflected_orig_shape"``, tuple of int (optional): original shape of the image before reflecting. Present if ``reflect_to_complete_shape``
               is ``True``.
             * ``"img_file_to_close"``, h5py.File (optional): file of the image to close. Present if the loaded file is H5.

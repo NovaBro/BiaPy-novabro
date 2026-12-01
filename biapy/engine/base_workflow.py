@@ -19,22 +19,23 @@ import numpy as np
 from tqdm import tqdm
 from abc import ABCMeta, abstractmethod
 import torch.distributed as dist
-from typing import Any, Dict, Optional, List
+from typing import Any, Dict, Optional, List, Tuple
 from numpy.typing import NDArray
 from yacs.config import CfgNode as CN
 import pandas as pd
 
 import biapy
-from bioimageio.spec import load_description
 
 from biapy.models import (
     build_model,
     build_torchvision_model,
     build_bmz_model,
+    load_bmz_model_description,
     is_biapy_model,
     get_bmz_model_kwargs,
     check_bmz_args,
     get_last_layer_info,
+    load_model_arch_from_checkpoint,
 )
 from biapy.models.blocks import get_activation
 from biapy.engine import prepare_optimizer, build_callbacks
@@ -56,6 +57,11 @@ from biapy.utils.misc import (
     MetricLogger,
     to_pytorch_format,
     to_numpy_format,
+    PREVIEW_LABEL_COLORS,
+    activation_value_range,
+    build_preview_rows,
+    build_preview_spec,
+    render_preview_panel,
     is_dist_avail_and_initialized,
     setup_for_distributed,
     update_dict_with_existing_keys,
@@ -73,16 +79,18 @@ from biapy.utils.util import (
     PhaseProgress,
 )
 from biapy.engine.train_engine import train_one_epoch, evaluate
+from biapy.engine.metrics import FOREGROUND_METRIC_NAMES, split_outputs
 from biapy.data.data_2D_manipulation import (
     crop_data_with_overlap,
     merge_data_with_overlap,
 )
+from biapy.data.ome_zarr import resolve_axes, report_ome_zarr_images
+from biapy.data.chunked_writer import ChunkedZarrWriter, finish_output
 from biapy.data.data_3D_manipulation import (
     crop_3D_data_with_overlap,
     merge_3D_data_with_overlap,
     order_dimensions,
-    looks_like_hdf5,
-    looks_like_precomputed,
+    is_chunked,
 )
 from biapy.data.data_manipulation import (
     load_and_prepare_train_data,
@@ -96,12 +104,14 @@ from biapy.data.pre_processing import resize_images
 from biapy.data.post_processing.post_processing import (
     ensemble_predictions,
 )
+from biapy.data.post_processing.tta import parse_model_output_channel_names
 from biapy.data.roi_mask import load_roi_mask
 from biapy.data.post_processing import apply_post_processing
 from biapy.data.pre_processing import preprocess_data
-from biapy.data.pre_processing import set_cellpose_diameters
-from biapy.data.pre_processing import set_file_resolutions
-from biapy.data.norm import normalize_image
+from biapy.data.pre_processing import compute_cellpose_diameters
+from biapy.data.pre_processing import set_file_resolutions, set_test_file_resolutions
+from biapy.data.pre_processing import load_resolution_stats
+from biapy.data.norm import normalize_image, target_norm_is_fixed
 from biapy.data.generators.chunked_test_pair_data_generator import chunked_test_pair_data_generator
 from biapy.engine.chunked_tiles import ChunkedTileProcessor
 from biapy.data.dataset import PatchCoords
@@ -207,7 +217,7 @@ class Base_Workflow(metaclass=ABCMeta):
         self.in_val_epoch = False
 
         # In-memory prediction controls (see BiaPy.predict): gate disk writes and collect
-        # the produced arrays in self._predictions (tagged with a "raw"/"post" role).
+        # the produced outputs in self._predictions (tagged with a "raw"/"final"/"post" role).
         self.save_to_disk = True
         self.return_prediction = False
         self._predictions = []
@@ -263,6 +273,12 @@ class Base_Workflow(metaclass=ABCMeta):
             self.resolution = [
                 1,
             ] + self.resolution
+        # Per-file resolution override for TEST (test() sets self.resolution from this map per
+        # current_sample, falling back to the default above). Only when DATA.TEST.RESOLUTION_FROM_JSON.
+        self._default_test_resolution: List[int | float] = list(self.resolution)
+        self._test_resolution_map: Dict[str, Tuple[float, ...]] = (
+            load_resolution_stats(self.cfg.DATA.TEST.PATH) if self.cfg.DATA.TEST.RESOLUTION_FROM_JSON else {}
+        )
 
         self.world_size = get_world_size()
         self.global_rank = get_rank()
@@ -320,15 +336,7 @@ class Base_Workflow(metaclass=ABCMeta):
 
                     if "model_arch" in self.cfg.MODEL.ITEMS_TO_LOAD_FROM_CHECKPOINT:
                         print("Model architecture will be loaded from checkpoint.")
-                        # Save current model config
-                        tmp_BMZ_config = self.cfg.MODEL.clone()
-
-                        update_dict_with_existing_keys(self.cfg["MODEL"], tmp_cfg["MODEL"])
-
-                        # Restore some model config
-                        self.cfg["MODEL"]["BMZ"] = tmp_BMZ_config["BMZ"]
-                        self.cfg["MODEL"]["OUT_CHECKPOINT_FORMAT"] = tmp_BMZ_config["OUT_CHECKPOINT_FORMAT"]
-                        self.cfg["MODEL"]["SKIP_UNMATCHED_LAYERS"] = tmp_BMZ_config["SKIP_UNMATCHED_LAYERS"]
+                        load_model_arch_from_checkpoint(self.cfg, tmp_cfg)
 
                         # Check if the merge is coherent
                         self.cfg["MODEL"]["LOAD_CHECKPOINT"] = True
@@ -342,22 +350,18 @@ class Base_Workflow(metaclass=ABCMeta):
             # Adapt configuration to match the one defined in the RDF
             option_list = []
             for key, val in opts.items():
+                if "DATA.NORMALIZATION" in key and "norm" not in self.cfg.MODEL.ITEMS_TO_LOAD_FROM_CHECKPOINT:
+                    continue
+                if "DATA.PATCH_SIZE" in key and "model_arch" not in self.cfg.MODEL.ITEMS_TO_LOAD_FROM_CHECKPOINT:
+                    continue
                 old_val = get_cfg_key_value(cfg, key)
-                change = False
-
-                # Not changing patch size if only the channel dimension is different
-                if "DATA.PATCH_SIZE" in key:
-                    if old_val[:-1] != val[:-1]:
-                        change = True
-                elif old_val != val:
-                    change = True
-                if change:
+                if old_val != val:
                     print(f"[BMZ] Changed '{key}' from '{old_val}' to '{val}' as defined in the RDF")
                     option_list.append(key)
                     option_list.append(val)
 
             print("Loading BioImage Model Zoo pretrained model . . .")
-            self.bmz_config["original_bmz_config"] = load_description(self.cfg.MODEL.BMZ.SOURCE_MODEL_ID)
+            self.bmz_config["original_bmz_config"] = load_bmz_model_description(self.cfg.MODEL.BMZ.SOURCE_MODEL_ID)
 
             self.cfg.merge_from_list(option_list)
 
@@ -382,6 +386,8 @@ class Base_Workflow(metaclass=ABCMeta):
             "per_upper_bound": cfg.DATA.NORMALIZATION.PERC_CLIP.UPPER_PERC,
             "lower_bound_val": cfg.DATA.NORMALIZATION.PERC_CLIP.LOWER_VALUE,
             "upper_bound_val": cfg.DATA.NORMALIZATION.PERC_CLIP.UPPER_VALUE,
+            "scale_range_lower_perc": cfg.DATA.NORMALIZATION.SCALE_RANGE.LOWER_PERC,
+            "scale_range_upper_perc": cfg.DATA.NORMALIZATION.SCALE_RANGE.UPPER_PERC,
             "mean": cfg.DATA.NORMALIZATION.ZERO_MEAN_UNIT_VAR.MEAN_VAL,
             "std": cfg.DATA.NORMALIZATION.ZERO_MEAN_UNIT_VAR.STD_VAL,
             # None (default) => target normalized like the input, as before. See DATA.NORMALIZATION.TARGET.
@@ -396,6 +402,8 @@ class Base_Workflow(metaclass=ABCMeta):
                     "out_dtype": "float32",
                     "norm_target": False,
                     "percentile_clip": cfg.DATA.NORMALIZATION.TARGET.PERC_CLIP.ENABLE,
+                    "per_lower_bound": cfg.DATA.NORMALIZATION.TARGET.PERC_CLIP.LOWER_PERC,
+                    "per_upper_bound": cfg.DATA.NORMALIZATION.TARGET.PERC_CLIP.UPPER_PERC,
                     "lower_bound_val": cfg.DATA.NORMALIZATION.TARGET.PERC_CLIP.LOWER_VALUE,
                     "upper_bound_val": cfg.DATA.NORMALIZATION.TARGET.PERC_CLIP.UPPER_VALUE,
                     "mean": cfg.DATA.NORMALIZATION.TARGET.ZERO_MEAN_UNIT_VAR.MEAN_VAL,
@@ -405,6 +413,9 @@ class Base_Workflow(metaclass=ABCMeta):
                 else None
             ),
         }
+        if self.norm_module["target_norm_override"] is not None:
+            # Per-image target stats come from each GT's dataset info
+            self.norm_module["norm_target"] = not target_norm_is_fixed(self.norm_module["target_norm_override"])
         print("Normalization module created with the following configuration:")
         for key, val in self.norm_module.items():
             print(f"  {key}: {val}")
@@ -445,6 +456,9 @@ class Base_Workflow(metaclass=ABCMeta):
         # Description of the file created by that process. Set when the prediction loop runs.
         self.chunked_output_info = {}
         self.chunked_tiles = None
+        # Set while the Zarr file written by chunks is still going to be modified (e.g. by the merging of
+        # the instances), so 'finish_chunked_output' waits until it is final
+        self.defer_chunked_output_finish = False
 
     def _chunked_progress_message(self, progress: float, start_time: float, tiles_to_process: int) -> str:
         """
@@ -603,6 +617,24 @@ class Base_Workflow(metaclass=ABCMeta):
             raise ValueError("'test_metric_names' needs to be defined. Correct define_metrics() function")
         if self.loss is None:
             raise ValueError("'loss' needs to be defined. Correct define_metrics() function")
+        # Read by the front-ends (e.g. the Fiji plugin's training charts) to name the loss
+        print("Loss function: {}".format(self.loss_description()))
+
+    def loss_description(self) -> str:
+        """
+        Human readable name of the loss, e.g. "Dice + cross-entropy" (from ``LOSS.TYPE`` and ``LOSS.WEIGHTS``).
+        Workflows whose loss is not set by ``LOSS.TYPE`` override it.
+        """
+        names = [str(n) for n in self.cfg.LOSS.TYPE]
+        if not names:
+            return type(self.loss).__name__
+        weights = list(self.cfg.LOSS.WEIGHTS) if len(self.cfg.LOSS.WEIGHTS) == len(names) else [1] * len(names)
+        readable = {"CE": "cross-entropy", "DICE": "Dice", "CLDICE": "clDice", "MAE": "MAE (L1)", "MSE": "MSE (L2)"}
+        terms = [
+            ("{:g} x ".format(w) if len(set(weights)) > 1 else "") + readable.get(n.upper(), n)
+            for n, w in zip(names, weights)
+        ]
+        return " + ".join(terms) + (" + contrastive" if self.cfg.LOSS.CONTRAST.ENABLE else "")
 
     @abstractmethod
     def metric_calculation(
@@ -664,19 +696,30 @@ class Base_Workflow(metaclass=ABCMeta):
         train_zarr_data_information = {
             "raw_path": self.cfg.DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH,
             "gt_path": self.cfg.DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA_GT_PATH,
-            "use_gt_path": self.cfg.PROBLEM.TYPE != "INSTANCE_SEG",
+            "use_gt_path": True,
             "multiple_data_within_zarr": self.cfg.DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA,
             "input_img_axes": self.cfg.DATA.TRAIN.INPUT_IMG_AXES_ORDER,
             "input_mask_axes": self.cfg.DATA.TRAIN.INPUT_MASK_AXES_ORDER,
+            "use_ome_metadata": not self.cfg.DATA.OME_ZARR.IGNORE_METADATA,
         }
         val_zarr_data_information = {
             "raw_path": self.cfg.DATA.VAL.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH,
             "gt_path": self.cfg.DATA.VAL.INPUT_ZARR_MULTIPLE_DATA_GT_PATH,
-            "use_gt_path": self.cfg.PROBLEM.TYPE != "INSTANCE_SEG",
+            "use_gt_path": True,
             "multiple_data_within_zarr": self.cfg.DATA.VAL.INPUT_ZARR_MULTIPLE_DATA,
             "input_img_axes": self.cfg.DATA.VAL.INPUT_IMG_AXES_ORDER,
             "input_mask_axes": self.cfg.DATA.VAL.INPUT_MASK_AXES_ORDER,
+            "use_ome_metadata": not self.cfg.DATA.OME_ZARR.IGNORE_METADATA,
         }
+
+        # Same GT_PATH override as Instance_Segmentation_Workflow.__init__, mirrored for val.
+        val_mask_path = self.cfg.DATA.VAL.GT_PATH
+        if (
+            self.cfg.PROBLEM.TYPE == "INSTANCE_SEG"
+            and self.cfg.PROBLEM.INSTANCE_SEG.TYPE != "synapses"
+            and self.cfg.DATA.VAL.INPUT_ZARR_MULTIPLE_DATA
+        ):
+            val_mask_path = self.cfg.DATA.VAL.PATH
 
         (
             self.X_train,
@@ -690,7 +733,7 @@ class Base_Workflow(metaclass=ABCMeta):
             train_ov=self.cfg.DATA.TRAIN.OVERLAP,
             train_padding=self.cfg.DATA.TRAIN.PADDING,
             val_path=self.cfg.DATA.VAL.PATH,
-            val_mask_path=self.cfg.DATA.VAL.GT_PATH,
+            val_mask_path=val_mask_path,
             val_in_memory=self.cfg.DATA.VAL.IN_MEMORY,
             val_ov=self.cfg.DATA.VAL.OVERLAP,
             val_padding=self.cfg.DATA.VAL.PADDING,
@@ -726,12 +769,13 @@ class Base_Workflow(metaclass=ABCMeta):
             ),
             filter_by_entire_image=self.cfg.DATA.FILTER_BY_IMAGE,
             norm_before_filter=self.cfg.DATA.TRAIN.FILTER_SAMPLES.NORM_BEFORE,
-            random_crops_in_DA=self.cfg.DATA.TRAIN.EXTRACT_RANDOM_PATCH,
+            random_crops_in_DA=self.cfg.DATA.TRAIN.PATCH_SAMPLING != "tiles",
             y_upscaling=self.cfg.PROBLEM.SUPER_RESOLUTION.UPSCALING,
             gt_channels_expected=self.gt_channels_expected,
             reflect_to_complete_shape=self.cfg.DATA.REFLECT_TO_COMPLETE_SHAPE,
             convert_to_rgb=self.cfg.DATA.FORCE_RGB,
             is_y_mask=self.is_y_mask,
+            super_resolution=(self.cfg.PROBLEM.TYPE == "SUPER_RESOLUTION"),
             is_3d=(self.cfg.PROBLEM.NDIM == "3D"),
             train_zarr_data_information=train_zarr_data_information,
             val_zarr_data_information=val_zarr_data_information,
@@ -746,10 +790,10 @@ class Base_Workflow(metaclass=ABCMeta):
 
         # Attach the per-image Cellpose diameter to each GT DatasetFile so the train generator can
         # rescale each patch by DIAM_MEAN / diameter (mirroring Cellpose's diameter normalization).
-        self.cellpose_diameter = set_cellpose_diameters(self.cfg, self.Y_train, self.Y_val)
+        self.cellpose_diameter = compute_cellpose_diameters(self.cfg, self.Y_train, self.Y_val)
 
-        # Attach the per-image physical resolution to each raw DatasetFile so the train generator can
-        # rescale each patch toward DATA.RESOLUTION_NORM.TARGET_RESOLUTION.
+        # Attach the per-image physical resolution to each raw DatasetFile (used for 'A'-channel
+        # generation when units == 'physical_nm').
         set_file_resolutions(self.cfg, self.X_train, self.X_val)
 
         # Ensure all the processes have read the data
@@ -877,11 +921,13 @@ class Base_Workflow(metaclass=ABCMeta):
         if self.cfg.MODEL.SOURCE == "biapy":
             assert self.model
             pred = self.model(in_img)
+            outputs = split_outputs(pred)
 
             # Recover the original shape of the input, as not all the model return a prediction
             # of the same size as the input image
             if (
-                not (self.cfg.LOSS.CONTRAST.ENABLE and is_train)
+                len(outputs) == 1
+                and not (self.cfg.LOSS.CONTRAST.ENABLE and is_train)
                 and not (self.cfg.PROBLEM.TYPE == "SELF_SUPERVISED" and self.cfg.PROBLEM.SELF_SUPERVISED.PRETEXT_TASK.lower() == "masking") 
                 and self.cfg.PROBLEM.TYPE not in ["CLASSIFICATION", "SUPER_RESOLUTION"]
             ):
@@ -899,14 +945,15 @@ class Base_Workflow(metaclass=ABCMeta):
                         sshape = (in_img.shape[0],) + (pred.shape[1],) + in_img.shape[2:]
                         pred = resize(pred, sshape, mode=mode)
             
-            # Allow multiple outputs
-            if isinstance(pred, list):
-                for i in range(len(pred)):
-                    if apply_act:
-                        pred[i] = self.apply_model_activations(pred[i], training=is_train)
-            else:
-                if apply_act:
-                    pred = self.apply_model_activations(pred, training=is_train) # type: ignore
+            # Allow multiple outputs (see split_outputs)
+            if apply_act:
+                outputs = [self.apply_model_activations(o, training=is_train) for o in split_outputs(pred)]
+                if isinstance(pred, list):
+                    pred = outputs
+                elif isinstance(pred, dict) and len(outputs) > 1:
+                    pred = {k: [o[k] for o in outputs] if isinstance(v, list) else v for k, v in pred.items()}
+                else:
+                    pred = outputs[0]
         elif self.cfg.MODEL.SOURCE == "bmz":
             pred = self.apply_model_activations(self.bmz_model_call(in_img, is_train), training=is_train)
         elif self.cfg.MODEL.SOURCE == "torchvision":
@@ -973,7 +1020,7 @@ class Base_Workflow(metaclass=ABCMeta):
             self.model = torch.nn.parallel.DistributedDataParallel(
                 self.model,
                 device_ids=[self.args.gpu],
-                find_unused_parameters=False,
+                find_unused_parameters=self.cfg.MODEL.FIND_UNUSED_PARAMETERS,
             )
             self.model_without_ddp = self.model.module
         self.model_prepared = True
@@ -1034,6 +1081,337 @@ class Base_Workflow(metaclass=ABCMeta):
             self.plot_values[self.train_metric_names[i]] = []
             self.plot_values["val_" + self.train_metric_names[i]] = []
 
+    def _prepare_train_pred_sample_batch(self):
+        """Pick a fixed batch (val data if available, else train data), save its input/GT and samples.json."""
+        source_generator = self.val_generator if self.val_generator else self.train_generator
+        n = self.cfg.TRAIN.SAVE_TRAIN_PREDS_NUM_SAMPLES
+        dataset = getattr(source_generator, "dataset", None)
+        sample_ids: List[int] = []
+        try:
+            if dataset is not None and len(dataset) > 0:
+                sample_ids, items = self._pick_train_pred_samples(dataset, n)
+                images, targets = source_generator.collate_fn(items)
+            else:
+                images, targets = next(iter(source_generator))
+                images = images[:n]
+                targets = targets[:n] if targets is not None else None
+        except Exception as e:
+            print(f"WARNING: could not extract a fixed batch for TRAIN.SAVE_TRAIN_PREDS_FREQ ({e}). Disabling it.")
+            self.cfg.defrost()
+            self.cfg.TRAIN.SAVE_TRAIN_PREDS_FREQ = -1
+            self.cfg.freeze()
+            return
+
+        self._train_pred_sample_batch = images
+        out_dir = self.cfg.PATHS.TRAIN_PRED_SAMPLES
+        images_np = images.cpu().numpy() if torch.is_tensor(images) else np.asarray(images)
+        self._train_pred_sample_images_np = images_np
+        self._train_pred_sample_targets_np = None
+        self._train_pred_sample_targets_raw = None
+        save_tif(images_np, os.path.join(out_dir, "input"), verbose=False)
+        try:
+            targets_np = None
+            if targets is not None:
+                targets_np = targets.cpu().numpy() if torch.is_tensor(targets) else np.asarray(targets)
+                self._train_pred_sample_targets_raw = targets_np
+            targets_np = self._train_pred_shown_targets(images_np, targets_np)
+            if targets_np is not None and targets_np.ndim == images_np.ndim:
+                save_tif(targets_np, os.path.join(out_dir, "gt"), verbose=False)
+                self._train_pred_sample_targets_np = targets_np
+        except Exception as e:
+            print(f"WARNING: could not save ground-truth preview for TRAIN.SAVE_TRAIN_PREDS_FREQ ({e})")
+
+        # A first prediction gives the number of output channels
+        n_pred = 0
+        try:
+            pred_np = self._train_pred_raw_to_numpy(self._predict_train_pred_batch())
+            n_pred = pred_np.shape[-1] if pred_np is not None else 0
+        except Exception as e:
+            print(f"WARNING: could not predict the training prediction samples ({e})")
+        targets_np = self._train_pred_sample_targets_np
+        panels = self._train_pred_preview_spec(
+            images_np.shape[-1], targets_np.shape[-1] if targets_np is not None else None, n_pred
+        )
+        self._train_pred_preview = {
+            "panels": panels,
+            "rows": build_preview_rows(panels["input"], panels["gt"], panels["pred"]),
+            "columns": self._train_pred_columns(),
+        }
+
+        names = [self._train_pred_sample_name(dataset, i) for i in sample_ids]
+        info = {
+            "workflow": self.cfg.PROBLEM.TYPE,
+            "ndim": self.cfg.PROBLEM.NDIM,
+            # Same zero-padding as save_tif
+            "samples": [
+                {"file": str(k).zfill(len(str(len(images_np)))) + ".tif", "image": names[k] if k < len(names) else None}
+                for k in range(len(images_np))
+            ],
+            **self._train_pred_preview,
+            "label_colors": PREVIEW_LABEL_COLORS,
+        }
+        self._train_pred_samples_info(info)
+        try:
+            tmp = os.path.join(out_dir, "samples.json.tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(info, f, indent=2)
+            os.replace(tmp, os.path.join(out_dir, "samples.json"))
+        except Exception as e:
+            print(f"WARNING: could not save the description of the training prediction samples ({e})")
+        print(
+            f"Tracking {len(images_np)} fixed sample(s) for periodic training predictions "
+            f"(every {self.cfg.TRAIN.SAVE_TRAIN_PREDS_FREQ} epochs) in: {out_dir}"
+            + (f" (from: {', '.join(str(x) for x in names)})" if names else "")
+        )
+
+    # Samples considered to choose the ones followed by 'TRAIN.SAVE_TRAIN_PREDS_FREQ', and the time spent reading them
+    # at most (they are read as in training, which with big images not loaded in memory takes a while)
+    TRAIN_PRED_CANDIDATES = 32
+    TRAIN_PRED_PICK_SECONDS = 15
+
+    def _pick_train_pred_samples(self, dataset, n: int) -> Tuple[List[int], List[Any]]:
+        """
+        The ``n`` samples to follow in the training predictions: the most informative (see
+        :meth:`_select_train_pred_samples`) among up to ``TRAIN_PRED_CANDIDATES`` spread over the dataset, so they
+        show what the model learns (e.g. foreground, not only background). Returns their indexes in the dataset
+        and their items, in dataset order.
+        """
+        total = len(dataset)
+        candidates = sorted({int(i) for i in np.linspace(0, total - 1, min(total, max(n, self.TRAIN_PRED_CANDIDATES)))})
+        start = time.time()
+        ids, items = [], []
+        for i in candidates:
+            ids.append(i)
+            items.append(dataset[i])
+            if len(items) >= n and time.time() - start > self.TRAIN_PRED_PICK_SECONDS:
+                break
+        try:
+            chosen = sorted(self._select_train_pred_samples(items, n))
+        except Exception as e:
+            print(f"WARNING: could not choose the training prediction samples ({e}). Using the first ones")
+            chosen = list(range(min(n, len(items))))
+        return [ids[k] for k in chosen], [items[k] for k in chosen]
+
+    def _select_train_pred_samples(self, items: List[Any], n: int) -> List[int]:
+        """
+        Positions in ``items`` (dataset items, i.e. ``(input, target)``) of the ``n`` samples to follow. By default
+        the ones whose target varies the most (mean standard deviation of its channels): a mask with foreground and
+        background, or with several classes, before one with only background, and a detailed image before a flat one.
+        Without targets, the input's.
+        """
+        def variation(x) -> float:
+            a = x.detach().cpu().numpy() if torch.is_tensor(x) else np.asarray(x)
+            a = a.astype(np.float32, copy=False)
+            if a.ndim == 0 or a.size == 0:
+                return 0.0
+            return float(np.mean([np.std(a[..., c]) for c in range(a.shape[-1])]))
+
+        scores = []
+        for item in items:
+            target = item[1] if isinstance(item, (tuple, list)) and len(item) > 1 else None
+            has_target = target is not None and (torch.is_tensor(target) or isinstance(target, np.ndarray)) and target.ndim > 1
+            scores.append(variation(target if has_target else item[0]))
+        return sorted(range(len(items)), key=lambda k: -scores[k])[:n]
+
+    @staticmethod
+    def _train_pred_sample_name(dataset, index: int) -> Optional[str]:
+        """File name of the image the ``index``-th sample of ``dataset`` is extracted from, if known."""
+        try:
+            X = dataset.X
+            sample = X.sample_list[index % len(X.sample_list)]
+            return os.path.basename(X.dataset_info[sample.fid].path)
+        except Exception:
+            return None
+
+    def _train_pred_samples_info(self, info: Dict):
+        """Add workflow-specific entries to samples.json."""
+        pass
+
+    def _train_pred_shown_targets(self, images_np: NDArray, targets_np: Optional[NDArray]) -> Optional[NDArray]:
+        """What the GT column of the training prediction samples shows (default: the targets)."""
+        return targets_np
+
+    def _train_pred_columns(self) -> Dict[str, Dict[str, str]]:
+        """
+        Columns ("input"/"gt") that show something else than their default: ``{"title": str, "info": str}`` each,
+        the info explaining it to the user (e.g. ``{"gt": {"title": "Masked input", "info": "..."}}``).
+        """
+        return {}
+
+    def _predict_train_pred_batch(self):
+        """Predict the fixed batch in eval mode with a fixed seed (same MAE mask every epoch), restoring the RNG."""
+        was_training = self.model.training
+        self.model.eval()
+        cuda = [torch.cuda.current_device()] if self.device.type == "cuda" else []
+        try:
+            with torch.no_grad(), torch.random.fork_rng(devices=cuda):
+                torch.manual_seed(0)
+                return self.model_call_func(self._train_pred_sample_batch, is_train=False)
+        finally:
+            if was_training:
+                self.model.train(True)
+
+    def _save_train_pred_samples(self, epoch: int):
+        """Re-predict the fixed sample batch and save the current prediction to disk."""
+        try:
+            pred_raw = self._predict_train_pred_batch()
+            out_dir = os.path.join(self.cfg.PATHS.TRAIN_PRED_SAMPLES, "pred_epoch_{:04d}".format(epoch + 1))
+            pred_np = self._train_pred_raw_to_numpy(pred_raw)
+            if pred_np is not None:
+                save_tif(pred_np, out_dir, verbose=False)
+            self._save_train_pred_extra(pred_raw, out_dir)
+
+            if self.cfg.TRAIN.SAVE_TRAIN_PREDS_SHOW:
+                self._display_train_pred_samples(epoch, pred_np, self._train_pred_sample_captions(pred_raw))
+        except Exception as e:
+            print(f"WARNING: could not save training prediction preview at epoch {epoch + 1} ({e})")
+
+    def _train_pred_raw_to_numpy(self, pred_raw) -> Optional[NDArray]:
+        """Raw model output as a numpy array (class head appended as last channels), or None to skip it."""
+        if isinstance(pred_raw, dict):
+            if "pred" in pred_raw and "class" in pred_raw and pred_raw["class"].shape[2:] == pred_raw["pred"].shape[2:]:
+                pred_raw = torch.cat([pred_raw["pred"], pred_raw["class"]], dim=1)
+            else:
+                pred_raw = pred_raw["pred"] if "pred" in pred_raw else next(iter(pred_raw.values()))
+        elif isinstance(pred_raw, list):
+            pred_raw = pred_raw[0]
+        return to_numpy_format(pred_raw, self.axes_order_back)
+
+    def _save_train_pred_extra(self, pred_raw, out_dir: str):
+        """Save non-image predictions (e.g. classification scores) in ``out_dir``."""
+        pass
+
+    def _train_pred_sample_captions(self, pred_raw) -> Optional[List[str]]:
+        """Notebook caption per tracked sample, or None."""
+        return None
+
+    def _train_pred_output_channels(self, n_pred: int) -> Tuple[Optional[List[str]], int]:
+        """Names of the prediction channels (None if unknown) and number of trailing class-head channels."""
+        class_ch = 0
+        if getattr(self, "separated_class_channel", False) and "class" in self.model_output_channel_info:
+            class_ch = self.model_output_channels[self.model_output_channel_info.index("class")]
+        names = parse_model_output_channel_names(self.model_output_channel_info)
+        if len(names) + class_ch == n_pred:
+            return names + ["class"] * class_ch, class_ch
+        if 0 < class_ch < n_pred:
+            return None, class_ch
+        return None, 0
+
+    def _train_pred_value_ranges(self, n_pred: int) -> List[Optional[Tuple[float, float]]]:
+        """Value range of each prediction channel, from its activation."""
+        if len(self.head_activations) != n_pred or not self.apply_activations:
+            return [None] * n_pred
+        return [activation_value_range(a) for a in self.head_activations]
+
+    def _train_pred_gt_channel_names(self, n_gt: int, n_pred: int) -> Optional[List[str]]:
+        """Names of the GT channels (None if unknown): the prediction ones with the class head as one channel."""
+        names, class_ch = self._train_pred_output_channels(n_pred)
+        if names is None:
+            return None
+        names = names[: len(names) - class_ch] + (["class"] if class_ch else [])
+        return names if len(names) == n_gt else None
+
+    def _train_pred_preview_spec(self, n_input: int, n_gt: Optional[int], n_pred: int) -> Dict[str, List[Dict]]:
+        """
+        Preview panels (see :func:`build_preview_spec`) of the input, GT and prediction, used by the notebook
+        display and saved in samples.json (read by the Fiji plugin). Default: input composite, prediction
+        split per channel with the class head as one labels panel.
+        """
+        pred_names, class_ch = self._train_pred_output_channels(n_pred)
+        pred = build_preview_spec(
+            n_pred, "split", class_channels=class_ch, channel_names=pred_names,
+            value_ranges=self._train_pred_value_ranges(n_pred),
+        )
+        gt: List[Dict] = []
+        if n_gt:
+            gt = build_preview_spec(n_gt, "split", channel_names=self._train_pred_gt_channel_names(n_gt, n_pred))
+            gt = self._match_gt_preview_to_pred(gt, pred)
+        return {"input": build_preview_spec(n_input, "composite"), "gt": gt, "pred": pred}
+
+    def _composite_preview_spec(self, n_input: int, n_gt: Optional[int], n_pred: int) -> Dict[str, List[Dict]]:
+        """Input, GT and prediction as composite images."""
+        pred = build_preview_spec(n_pred, "composite", value_ranges=self._train_pred_value_ranges(n_pred))
+        gt = self._match_gt_preview_to_pred(build_preview_spec(n_gt, "composite"), pred) if n_gt else []
+        return {"input": build_preview_spec(n_input, "composite"), "gt": gt, "pred": pred}
+
+    @staticmethod
+    def _match_gt_preview_to_pred(gt: List[Dict], pred: List[Dict]) -> List[Dict]:
+        """Give GT panels the mode/range of the prediction panel with the same key."""
+        by_key = {p["key"]: p for p in pred}
+        for g in gt:
+            p = by_key.get(g["key"])
+            if g["key"] in ("class", "instances") or (p is not None and p["mode"] == "labels"):
+                g["mode"], g["range"] = "labels", None
+            elif p is not None and g["mode"] == p["mode"]:
+                g["range"] = p["range"]
+        return gt
+
+    def _display_train_pred_samples(self, epoch: int, pred_np: Optional[NDArray], captions: Optional[List[str]] = None):
+        """
+        Render the tracked sample(s) inline (input | GT | prediction per row). Jupyter/Colab only; any failure
+        disables 'TRAIN.SAVE_TRAIN_PREDS_SHOW'.
+        """
+        try:
+            from IPython import get_ipython
+            from IPython.display import display
+            from ipykernel.zmqshell import ZMQInteractiveShell
+            import matplotlib.pyplot as plt
+
+            # isinstance, not a class-name check: Colab's shell subclasses ZMQInteractiveShell.
+            shell = get_ipython()
+            if not isinstance(shell, ZMQInteractiveShell):
+                raise RuntimeError("no notebook frontend available")
+
+            images_np = self._train_pred_sample_images_np
+            targets_np = self._train_pred_sample_targets_np
+            panels = self._train_pred_preview["panels"]
+            rows = self._train_pred_preview["rows"]
+            is_3d = self.cfg.PROBLEM.NDIM == "3D"
+            n_samples = len(images_np)
+
+            def mid_slice(img: NDArray) -> NDArray:
+                return img[img.shape[0] // 2] if is_3d else img
+
+            titles = {k: v["title"] for k, v in self._train_pred_preview.get("columns", {}).items()}
+            columns = [("input", images_np, titles.get("input", "input"))]
+            if targets_np is not None and panels["gt"]:
+                columns.append(("gt", targets_np, titles.get("gt", "GT")))
+            if pred_np is not None and panels["pred"]:
+                columns.append(("pred", pred_np, f"epoch {epoch + 1}"))
+
+            nrows = n_samples * len(rows)
+            ncols = len(columns)
+            fig, axes = plt.subplots(nrows, ncols, figsize=(3 * ncols, 3 * nrows), squeeze=False)
+            for ax in axes.ravel():
+                ax.axis("off")
+            for i in range(n_samples):
+                for r, row in enumerate(rows):
+                    for c, (kind, data, header) in enumerate(columns):
+                        if row[kind] is None:
+                            continue
+                        panel = panels[kind][row[kind]]
+                        img = render_preview_panel(mid_slice(data[i]), panel)
+                        ax = axes[i * len(rows) + r][c]
+                        if img.ndim == 2:
+                            vmin, vmax = panel["range"] if panel["range"] is not None else (None, None)
+                            ax.imshow(img, cmap="gray", vmin=vmin, vmax=vmax, interpolation="nearest")
+                        else:
+                            ax.imshow(img, interpolation="nearest")
+                        title = " ".join(t for t in (f"s{i}" if n_samples > 1 else "", header, panel["title"]) if t)
+                        if kind == "input" and captions is not None and i < len(captions):
+                            title += "\n" + captions[i]
+                        ax.set_title(title, fontsize=8)
+            fig.suptitle(f"Epoch {epoch + 1}")
+            fig.tight_layout(rect=(0, 0, 1, 0.96))
+
+            display(fig)
+            plt.close(fig)
+        except Exception as e:
+            print(f"WARNING: TRAIN.SAVE_TRAIN_PREDS_SHOW could not render inline ({e}). Disabling it.")
+            self.cfg.defrost()
+            self.cfg.TRAIN.SAVE_TRAIN_PREDS_SHOW = False
+            self.cfg.freeze()
+
     def train(self):
         """Training phase."""
         self.load_train_data()
@@ -1042,6 +1420,8 @@ class Base_Workflow(metaclass=ABCMeta):
         self.prepare_train_generators()
         self.prepare_logging_tool()
         self.early_stopping = build_callbacks(self.cfg)
+        if self.cfg.TRAIN.SAVE_TRAIN_PREDS_FREQ != -1 and is_main_process():
+            self._prepare_train_pred_sample_batch()
 
         assert (
             self.start_epoch is not None and self.model is not None and self.model_without_ddp is not None and self.loss
@@ -1081,8 +1461,17 @@ class Base_Workflow(metaclass=ABCMeta):
             print("~~~ Epoch {}/{} ~~~\n".format(epoch + 1, self.cfg.TRAIN.EPOCHS))
             e_start = time.time()
 
-            if self.args.distributed:
+            # A new order of the samples each epoch (the same in every process when distributed)
+            batch_sampler = getattr(self.train_generator, "batch_sampler", None)
+            if hasattr(batch_sampler, "set_epoch"):  # e.g. foreground oversampling's
+                batch_sampler.set_epoch(epoch)  # type: ignore
+            elif self.args.distributed:
                 self.train_generator.sampler.set_epoch(epoch)  # type: ignore
+            # Epoch-dependent losses
+            if isinstance(self.loss, torch.nn.Module):
+                for module in self.loss.modules():
+                    if hasattr(module, "set_epoch"):
+                        module.set_epoch(epoch)
             if self.log_writer:
                 self.log_writer.set_step(epoch * self.num_training_steps_per_epoch)
 
@@ -1126,6 +1515,11 @@ class Base_Workflow(metaclass=ABCMeta):
                         model_build_kwargs=self.model_build_kwargs,
                         extension=self.cfg.MODEL.OUT_CHECKPOINT_FORMAT,
                     )
+
+            # Save/show a preview of the model's predictions
+            if self.cfg.TRAIN.SAVE_TRAIN_PREDS_FREQ != -1 and is_main_process():
+                if (epoch + 1) % self.cfg.TRAIN.SAVE_TRAIN_PREDS_FREQ == 0 or epoch + 1 == self.cfg.TRAIN.EPOCHS:
+                    self._save_train_pred_samples(epoch)
 
             # Validation
             if self.val_generator:
@@ -1183,9 +1577,9 @@ class Base_Workflow(metaclass=ABCMeta):
                     self.log_writer.update(test_loss=test_stats["loss"], head="perf", step=epoch)
                     for i in range(len(self.train_metric_names)):
                         self.log_writer.update(
-                            test_iou=test_stats[self.train_metric_names[i]],
                             head="perf",
                             step=epoch,
+                            **{"test_" + self.train_metric_names[i]: test_stats[self.train_metric_names[i]]},
                         )
 
                 log_stats = {
@@ -1325,14 +1719,23 @@ class Base_Workflow(metaclass=ABCMeta):
             # Paths to the raw and gt within the Zarr file. Only used when 'DATA.TEST.INPUT_ZARR_MULTIPLE_DATA' is True.
             test_zarr_data_information = None
             if self.cfg.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA:
-                use_gt_path = True
-                if self.cfg.PROBLEM.TYPE != "INSTANCE_SEG" and self.cfg.PROBLEM.INSTANCE_SEG.TYPE != "synapses":
-                    use_gt_path = False
+                # Synapses take their ground truth from the raw data file (CREMI layout)
+                use_gt_path = not (
+                    self.cfg.PROBLEM.TYPE == "INSTANCE_SEG" and self.cfg.PROBLEM.INSTANCE_SEG.TYPE == "synapses"
+                )
                 test_zarr_data_information = {
                     "raw_path": self.cfg.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH,
                     "gt_path": self.cfg.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA_GT_PATH,
                     "use_gt_path": use_gt_path,
                 }
+
+            test_mask_path = self.cfg.DATA.TEST.GT_PATH
+            if (
+                self.cfg.PROBLEM.TYPE == "INSTANCE_SEG"
+                and self.cfg.PROBLEM.INSTANCE_SEG.TYPE != "synapses"
+                and self.cfg.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA
+            ):
+                test_mask_path = self.cfg.DATA.TEST.PATH
 
             (
                 self.X_test,
@@ -1340,13 +1743,16 @@ class Base_Workflow(metaclass=ABCMeta):
                 self.test_filenames,
             ) = load_and_prepare_test_data(
                 test_path=self.cfg.DATA.TEST.PATH,
-                test_mask_path=self.cfg.DATA.TEST.GT_PATH if self.use_gt else None,
+                test_mask_path=test_mask_path if self.use_gt else None,
                 multiple_raw_images=(
                     self.cfg.PROBLEM.TYPE == "IMAGE_TO_IMAGE"
                     and self.cfg.PROBLEM.IMAGE_TO_IMAGE.MULTIPLE_RAW_ONE_TARGET_LOADER
                 ),
                 test_zarr_data_information=test_zarr_data_information,
             )
+
+            if self.cfg.DATA.TEST.RESOLUTION_FROM_JSON:
+                set_test_file_resolutions(self.cfg, self.X_test)
 
     def destroy_test_data(self):
         """Delete test variable to release memory."""
@@ -1376,6 +1782,7 @@ class Base_Workflow(metaclass=ABCMeta):
                 X_test=self.X_test,
                 Y_test=self.Y_test,
                 norm_module=self.test_norm_module,
+                complete_shape_mode=self.padding_type,
             )
             # Save BMZ data if not available
             if "cover_raw" not in self.bmz_config or "cover_gt" not in self.bmz_config:
@@ -1496,6 +1903,8 @@ class Base_Workflow(metaclass=ABCMeta):
         instead of the images under ``DATA.TEST.PATH`` (see :meth:`load_test_data`).
         """
         self.load_test_data(image=image, gt=gt)
+        # A previous test() (e.g. an earlier predict()) left these filled, or turned them into arrays
+        self.all_pred, self.all_gt, self.metrics_per_test_file = [], [], []
         if not self.model_prepared:
             self.prepare_model()
         self.prepare_test_generators()
@@ -1536,6 +1945,21 @@ class Base_Workflow(metaclass=ABCMeta):
 
         # Process all the images
         for i, self.current_sample in enumerate(self.test_generator):  # type: ignore
+            # Per-file resolution override: from the OME-Zarr metadata or '_test_resolution_map' (see __init__).
+            file_resolution = self._test_resolution_map.get(self.current_sample["X_filename"])
+            ome_info = self.current_sample.get("X_ome")
+            if ome_info is not None:
+                report_ome_zarr_images(
+                    {self.current_sample["X_filename"]: ome_info},
+                    self.current_sample["X_dir"],
+                    ["DATA.TEST.INPUT_IMG_AXES_ORDER", "DATA.TEST.INPUT_MASK_AXES_ORDER", "DATA.TEST.RESOLUTION"],
+                )
+                file_resolution = ome_info.resolution("ZYX" if self.cfg.PROBLEM.NDIM == "3D" else "YX")
+            if file_resolution is not None:
+                self.resolution = [1] + list(file_resolution) if self.cfg.PROBLEM.NDIM == "2D" else list(file_resolution)
+            else:
+                self.resolution = list(self._default_test_resolution)
+
             self.current_sample_metrics = {"file": self.current_sample["X_filename"]}
             self.f_numbers = [i]
             if "Y" not in self.current_sample:
@@ -1543,15 +1967,10 @@ class Base_Workflow(metaclass=ABCMeta):
 
             # Decide whether to infer by chunks or not
             discarded = False
-            _, file_extension = os.path.splitext(self.current_sample["X_filename"])
             if self.cfg.TEST.BY_CHUNKS.ENABLE and self.cfg.PROBLEM.NDIM == "3D":
                 by_chunks = True
                 x_path = os.path.join(self.current_sample["X_dir"], self.current_sample["X_filename"])
-                if (
-                    not looks_like_hdf5(self.current_sample["X_filename"])
-                    and file_extension not in [".zarr", ".n5"]
-                    and not looks_like_precomputed(x_path)
-                ):
+                if not is_chunked(x_path):
                     print(
                         "WARNING: You are not using an image format that can extract patches without loading it entirely into memory. "
                         "The image formats that support this are: '.hdf5', '.hdf', '.h5', '.zarr', '.n5' and Neuroglancer "
@@ -1606,9 +2025,7 @@ class Base_Workflow(metaclass=ABCMeta):
                 print("Train loss: {}".format(np.min(self.plot_values["loss"])))
 
                 for i in range(len(self.train_metric_names)):
-                    metric_name = (
-                        "Foreground IoU" if self.train_metric_names[i] == "IoU" else self.train_metric_names[i]
-                    )
+                    metric_name = FOREGROUND_METRIC_NAMES.get(self.train_metric_names[i], self.train_metric_names[i])
                     print(
                         "Train {}: {}".format(
                             metric_name,
@@ -1621,9 +2038,7 @@ class Base_Workflow(metaclass=ABCMeta):
                     )
                 print("Validation loss: {}".format(self.val_best_loss))
                 for i in range(len(self.train_metric_names)):
-                    metric_name = (
-                        "Foreground IoU" if self.train_metric_names[i] == "IoU" else self.train_metric_names[i]
-                    )
+                    metric_name = FOREGROUND_METRIC_NAMES.get(self.train_metric_names[i], self.train_metric_names[i])
                     print(
                         "Validation {}: {}".format(
                             metric_name,
@@ -1791,15 +2206,7 @@ class Base_Workflow(metaclass=ABCMeta):
 
             # Apply normalization
             if apply_norm:
-                if self.cfg.PROBLEM.NDIM == "2D":
-                    # Transpose to (b,y,x,c) for normalization and back to (b,c,y,x) after
-                    self.bmz_config[sample_key], bmz_norm_used = normalize_image(self.bmz_config[sample_key].transpose(0, 2, 3, 1), self.norm_module)
-                    self.bmz_config[sample_key] = self.bmz_config[sample_key].astype(np.float32).transpose(0, 3, 1, 2)
-                else:  
-                    # Transpose to (b,z,y,x,c) for normalization and back to (b,c,z,y,x) after
-                    self.bmz_config[sample_key], bmz_norm_used = normalize_image(self.bmz_config[sample_key].transpose(0, 2, 3, 4, 1), self.norm_module)
-                    self.bmz_config[sample_key] = self.bmz_config[sample_key].astype(np.float32).transpose(0, 4, 1, 2, 3)
-                print("Normalization used in when creating BMZ data: {}".format(bmz_norm_used))
+                self.bmz_config[sample_key] = self.normalize_bmz_sample(self.bmz_config[sample_key])
 
         # Save test_input without the normalization if not already saved
         if "test_input" not in self.bmz_config:
@@ -1810,35 +2217,8 @@ class Base_Workflow(metaclass=ABCMeta):
             _prepare_bmz_sample("test_input_norm", img)
 
         # Model prediction
-        assert self.model and self.model_without_ddp
         assert isinstance(self.bmz_config["test_input_norm"], np.ndarray)
-        pred = self.model(torch.from_numpy(self.bmz_config["test_input_norm"]).to(self.device))
-
-        # MAE
-        if isinstance(pred, dict) and "mask" in pred:
-            pred = self.apply_model_activations(pred)
-            assert isinstance(pred, dict), "The model output should be a dictionary containing 'pred' and 'mask' for the MAE pretext task."
-            assert "pred" in pred and "mask" in pred, "The model output should contain 'pred' and 'mask' for the MAE pretext task."
-            mask = pred["mask"]
-            pred = pred["pred"]
-            pred, p_mask, _ = self.model_without_ddp.save_images(
-                torch.from_numpy(self.bmz_config["test_input_norm"]).to(self.device),
-                pred,
-                mask,
-                self.dtype,
-            ) # type: ignore
-
-            # We call MAE again with "return_just_preds" that sets a seed in the random masking to ensure that the same mask is applied here 
-            # and in the BMZ exported model. If not BMZ check will crash reproducing the output 
-            pred = self.model(torch.from_numpy(self.bmz_config["test_input_norm"]).to(self.device), return_just_preds=True)
-        else:
-            pred = self.apply_model_activations(pred)
-            # Multi-head concatenation
-            if isinstance(pred, dict):
-                if "class" in pred:
-                    pred = torch.cat((pred["pred"], torch.argmax(pred["class"], dim=1).unsqueeze(1)), dim=1)
-                else:
-                    pred = pred["pred"]
+        pred, p_mask = self._bmz_model_output(self.bmz_config["test_input_norm"])
 
         # Save output
         _prepare_bmz_sample("test_output", pred.clone().cpu().detach().numpy().astype(np.float32), apply_norm=False)
@@ -1851,6 +2231,97 @@ class Base_Workflow(metaclass=ABCMeta):
                 self.bmz_config["cover_gt"] = self.bmz_config["test_output"].copy().transpose(0, *range(2, self.bmz_config["test_output"].ndim), 1)[0]
             if self.cfg.DATA.N_CLASSES > 2 and self.cfg.PROBLEM.TYPE == "SEMANTIC_SEG":
                 self.bmz_config["cover_gt"] = np.expand_dims(np.argmax(self.bmz_config["cover_gt"], -1), -1)
+
+    def normalize_bmz_sample(self, img: NDArray) -> NDArray:
+        """
+        Normalize an image as done to create the BMZ test data.
+
+        Parameters
+        ----------
+        img : 4D/5D Numpy array
+            Unnormalized image in Torch axes order, i.e. ``(b,c,y,x)`` for 2D or ``(b,c,z,y,x)`` for 3D.
+
+        Returns
+        -------
+        img : 4D/5D Numpy array
+            Normalized float32 image, with the same axes.
+        """
+        if self.cfg.PROBLEM.NDIM == "2D":
+            # Transpose to (b,y,x,c) for normalization and back to (b,c,y,x) after
+            img, bmz_norm_used = normalize_image(img.transpose(0, 2, 3, 1), self.norm_module)
+            img = img.astype(np.float32).transpose(0, 3, 1, 2)
+        else:
+            # Transpose to (b,z,y,x,c) for normalization and back to (b,c,z,y,x) after
+            img, bmz_norm_used = normalize_image(img.transpose(0, 2, 3, 4, 1), self.norm_module)
+            img = img.astype(np.float32).transpose(0, 4, 1, 2, 3)
+        print("Normalization used in when creating BMZ data: {}".format(bmz_norm_used))
+        return img
+
+    @torch.no_grad()
+    def _bmz_model_output(self, img_norm: NDArray) -> Tuple[torch.Tensor, Optional[NDArray]]:
+        """
+        Run the model over a normalized image as done to create the BMZ test output (activations included).
+
+        Parameters
+        ----------
+        img_norm : 4D/5D Numpy array
+            Normalized image in Torch axes order.
+
+        Returns
+        -------
+        pred : Torch tensor
+            Model output.
+
+        p_mask : Numpy array or None
+            Masked input of the MAE pretext task, ``None`` otherwise.
+        """
+        # The model without DDP: when exporting, only the main process runs it
+        assert self.model_without_ddp
+        model = self.model_without_ddp
+        x = torch.from_numpy(img_norm).to(self.device)
+        pred = model(x)
+        p_mask = None
+
+        # MAE
+        if isinstance(pred, dict) and "mask" in pred:
+            pred = self.apply_model_activations(pred)
+            assert isinstance(pred, dict), "The model output should be a dictionary containing 'pred' and 'mask' for the MAE pretext task."
+            assert "pred" in pred and "mask" in pred, "The model output should contain 'pred' and 'mask' for the MAE pretext task."
+            mask = pred["mask"]
+            pred = pred["pred"]
+            pred, p_mask, _ = model.save_images(x, pred, mask, self.dtype)  # type: ignore
+
+            # We call MAE again with "return_just_preds" that sets a seed in the random masking to ensure that the same mask is applied here 
+            # and in the BMZ exported model. If not BMZ check will crash reproducing the output 
+            pred = model(x, return_just_preds=True)
+        else:
+            pred = self.apply_model_activations(pred)
+            # Multi-head concatenation
+            if isinstance(pred, dict):
+                if "class" in pred:
+                    pred = torch.cat((pred["pred"], torch.argmax(pred["class"], dim=1).unsqueeze(1)), dim=1)
+                else:
+                    pred = pred["pred"]
+        return pred, p_mask
+
+    def predict_bmz_sample(self, img: NDArray) -> NDArray:
+        """
+        Predict an image as done to create the BMZ test output (BiaPy's normalization, the model and its
+        activations), without storing anything. Used for BMZ test inputs not created by BiaPy, e.g. the original
+        one of a fine-tuned BMZ model.
+
+        Parameters
+        ----------
+        img : 4D/5D Numpy array
+            Unnormalized image in Torch axes order, i.e. ``(b,c,y,x)`` for 2D or ``(b,c,z,y,x)`` for 3D.
+
+        Returns
+        -------
+        pred : 4D/5D Numpy array
+            float32 prediction in Torch axes order.
+        """
+        pred, _ = self._bmz_model_output(self.normalize_bmz_sample(img.astype(np.float32)))
+        return pred.cpu().numpy().astype(np.float32)
 
     def apply_roi_mask(self, pred: NDArray) -> NDArray:
         """
@@ -1904,8 +2375,12 @@ class Base_Workflow(metaclass=ABCMeta):
             if not self.cfg.TEST.REUSE_PREDICTIONS:
                 original_data_shape = self.current_sample["X"].shape
 
-                # Crop if necessary
-                if self.current_sample["X"].shape[1:-1] != self.cfg.DATA.PATCH_SIZE[:-1]:
+                # Crop if necessary. With 'DATA.TEST.FORCE_PADDING' also images of the patch size, so they get the
+                # padding too
+                tile_sample = self.current_sample["X"].shape[1:-1] != self.cfg.DATA.PATCH_SIZE[:-1] or (
+                    self.cfg.DATA.TEST.FORCE_PADDING and any(p > 0 for p in self.cfg.DATA.TEST.PADDING)
+                )
+                if tile_sample:
                     # Copy X to be used later in full image
                     if self.cfg.PROBLEM.NDIM != "3D":
                         X_original = self.current_sample["X"].copy()
@@ -1980,7 +2455,7 @@ class Base_Workflow(metaclass=ABCMeta):
                 pred = self.predict_batches_in_test(self.current_sample["X"], self.current_sample["Y"])
 
                 # Reconstruct the predictions
-                if original_data_shape[1:-1] != self.cfg.DATA.PATCH_SIZE[:-1]:
+                if tile_sample:
                     if self.cfg.PROBLEM.NDIM == "3D":
                         original_data_shape = original_data_shape[1:]
                     f_name = merge_data_with_overlap if self.cfg.PROBLEM.NDIM == "2D" else merge_3D_data_with_overlap
@@ -2066,7 +2541,7 @@ class Base_Workflow(metaclass=ABCMeta):
                     if self.current_sample["Y"] is not None:
                         self.current_sample["Y"] = resize_images(
                             [self.current_sample["Y"]],
-                            output_shape=self.current_sample["rescaled_shape"][:-1]+(self.current_sample["Y"].shape[-1],),
+                            output_shape=(1,) + self.current_sample["rescaled_shape"][:-1] + (self.current_sample["Y"].shape[-1],),
                             order=0,
                             mode=self.cfg.DATA.PREPROCESS.RESIZE.MODE,
                             cval=self.cfg.DATA.PREPROCESS.RESIZE.CVAL,
@@ -2373,7 +2848,7 @@ class Base_Workflow(metaclass=ABCMeta):
                 if len(self.stats["per_crop"]) > 0:
                     for metric in self.test_metric_names:
                         if metric.lower() in self.stats["per_crop"]:
-                            metric_name = "Foreground IoU" if metric == "IoU" else metric
+                            metric_name = FOREGROUND_METRIC_NAMES.get(metric, metric)
                             self.test_metrics_message += (
                                 "Test {} (per patch): {}\n".format(
                                     metric_name,
@@ -2384,7 +2859,7 @@ class Base_Workflow(metaclass=ABCMeta):
                 if len(self.stats["merge_patches"]) > 0:
                     for metric in self.test_metric_names:
                         if metric.lower() in self.stats["merge_patches"]:
-                            metric_name = "Foreground IoU" if metric == "IoU" else metric
+                            metric_name = FOREGROUND_METRIC_NAMES.get(metric, metric)
                             self.test_metrics_message += (
                                 "Test {} (merge patches): {}\n".format(
                                     metric_name,
@@ -2395,7 +2870,7 @@ class Base_Workflow(metaclass=ABCMeta):
                 if len(self.stats["full_image"]) > 0:
                     for metric in self.test_metric_names:
                         if metric.lower() in self.stats["full_image"]:
-                            metric_name = "Foreground IoU" if metric == "IoU" else metric
+                            metric_name = FOREGROUND_METRIC_NAMES.get(metric, metric)
                             self.test_metrics_message += (
                                 "Test {} (per image): {}\n".format(
                                     metric_name,
@@ -2406,7 +2881,7 @@ class Base_Workflow(metaclass=ABCMeta):
             if self.post_processing["per_image"] and len(self.stats["merge_patches_post"]) > 0:
                 for metric in self.test_metric_names:
                     if metric.lower() in self.stats["merge_patches_post"]:
-                        metric_name = "Foreground IoU" if metric == "IoU" else metric
+                        metric_name = FOREGROUND_METRIC_NAMES.get(metric, metric)
                         self.test_metrics_message += (
                             "Test {} (merge patches - post-processing): {}\n".format(
                                 metric_name,
@@ -2417,7 +2892,7 @@ class Base_Workflow(metaclass=ABCMeta):
             if self.post_processing["as_3D_stack"] and len(self.stats["as_3D_stack_post"]) > 0:
                 for metric in self.test_metric_names:
                     if metric.lower() in self.stats["as_3D_stack_post"]:
-                        metric_name = "Foreground IoU" if metric == "IoU" else metric
+                        metric_name = FOREGROUND_METRIC_NAMES.get(metric, metric)
                         self.test_metrics_message += (
                             "Test {} (as 3D stack - post-processing): {}\n".format(
                                 metric_name,
@@ -2540,9 +3015,7 @@ class Base_Workflow(metaclass=ABCMeta):
             tgen: chunked_test_pair_data_generator = self.test_generator.dataset  # type: ignore
 
             # Get parallel data shape is ZYX
-            _, z_dim, _, y_dim, x_dim = order_dimensions(
-                tgen.X_parallel_data.shape, self.cfg.DATA.TEST.INPUT_IMG_AXES_ORDER
-            )
+            _, z_dim, _, y_dim, x_dim = order_dimensions(tgen.X_parallel_data.shape, tgen.input_axes)
             self.parallel_data_shape = [z_dim, y_dim, x_dim]
 
             # Same path 'ChunkedZarrWriter' (on-the-fly post-processing) and the raw-predictions
@@ -2559,6 +3032,9 @@ class Base_Workflow(metaclass=ABCMeta):
                 ChunkedTileProcessor(self, tgen)
                 if process_on_the_fly and self.chunked_process_writes_output
                 else None
+            )
+            self.prepare_chunked_outputs(
+                ([tgen.writer] if write_raw else []) + ([self.chunked_tiles.writer] if self.chunked_tiles else [])
             )
 
             # The tiles are distributed among the ranks, so each of them reports the progress of its own share
@@ -2664,14 +3140,8 @@ class Base_Workflow(metaclass=ABCMeta):
 
             tgen.close_open_files()
 
-            # Only after everyone finished writing, optionally convert to TIF on rank0
-            if self.cfg.TEST.BY_CHUNKS.SAVE_OUT_TIF and write_raw:
-                if self.cfg.SYSTEM.NUM_GPUS > 1 and is_dist_avail_and_initialized():
-                    dist.barrier()
-                if is_main_process():
-                    tgen.save_parallel_data_as_tif()
-                if self.cfg.SYSTEM.NUM_GPUS > 1 and is_dist_avail_and_initialized():
-                    dist.barrier()
+            if write_raw:
+                self.finish_chunked_output(tgen.writer.path)
 
         # A job restricted to the 'prediction' phase (e.g. a GPU-only job) leaves the workflow process
         # (instance creation, TIF, matching stats) to a later job that reuses the raw predictions.
@@ -2690,6 +3160,67 @@ class Base_Workflow(metaclass=ABCMeta):
             if self.cfg.TEST.VERBOSE:
                 print(f"[Rank {get_rank()} ({os.getpid()})] Finished predicting sample. Waiting for all ranks . . .")
             dist.barrier()
+
+    def prepare_chunked_outputs(self, writers: List[ChunkedZarrWriter]):
+        """
+        Before the ranks write the Zarr files of the "by chunks" setting: the main rank removes those left by a
+        previous run whose chunks are not aligned to the tiles written now (see
+        ``ChunkedZarrWriter.remove_if_misaligned``), while the rest wait.
+
+        Parameters
+        ----------
+        writers : list of ChunkedZarrWriter
+            Writers of the files.
+        """
+        if is_main_process():
+            for writer in writers:
+                writer.remove_if_misaligned()
+        if self.cfg.SYSTEM.NUM_GPUS > 1 and is_dist_avail_and_initialized():
+            dist.barrier()
+
+    def finish_chunked_output(self, path: str):
+        """
+        Finish a Zarr file written by all the ranks in the "by chunks" setting, once they are all done: create its
+        lower resolution levels (``DATA.OME_ZARR.PYRAMID_LEVELS``) and save it as TIF if
+        ``TEST.BY_CHUNKS.SAVE_OUT_TIF`` is set. The main rank does it while the rest wait. Nothing is done while
+        ``self.defer_chunked_output_finish`` is set, i.e. while the file is still going to be modified.
+
+        Parameters
+        ----------
+        path : str
+            Path to the Zarr file.
+        """
+        if self.defer_chunked_output_finish:
+            return
+        if self.cfg.SYSTEM.NUM_GPUS > 1 and is_dist_avail_and_initialized():
+            dist.barrier()
+        if is_main_process():
+            finish_output(
+                path,
+                self.chunked_output_axes(path),
+                pyramid_levels=self.cfg.DATA.OME_ZARR.PYRAMID_LEVELS,
+                save_as_tif=self.cfg.TEST.BY_CHUNKS.SAVE_OUT_TIF,
+            )
+        if self.cfg.SYSTEM.NUM_GPUS > 1 and is_dist_avail_and_initialized():
+            dist.barrier()
+
+    def chunked_output_axes(self, path: str) -> str:
+        """
+        Axes of a Zarr file written by the "by chunks" inference: from its OME-Zarr metadata or, if an older BiaPy
+        version wrote it, those of the test images plus the channel axis.
+
+        Parameters
+        ----------
+        path : str
+            Path to the Zarr file.
+
+        Returns
+        -------
+        axes : str
+            Axes of the file, e.g. ``'CZYX'``.
+        """
+        axes = self.cfg.DATA.TEST.INPUT_IMG_AXES_ORDER
+        return resolve_axes(path, axes if "C" in axes else axes + "C")[0]
 
     def after_one_chunk_raw_prediction(
         self, chunk_id: int, chunk: NDArray, chunk_in_data: PatchCoords, added_pad: List[List[int]]
@@ -2748,11 +3279,8 @@ class Base_Workflow(metaclass=ABCMeta):
         This function is called on all ranks.
         """
         if self.process_chunks_on_the_fly():
-            if self.cfg.TEST.BY_CHUNKS.SAVE_OUT_TIF:
-                if self.cfg.SYSTEM.NUM_GPUS > 1 and is_dist_avail_and_initialized():
-                    dist.barrier()
-                if is_main_process() and self.chunked_tiles:
-                    self.chunked_tiles.save_as_tif()
+            if self.chunked_tiles:
+                self.finish_chunked_output(self.chunked_tiles.writer.path)
             return
 
         # Create the generator
@@ -2767,11 +3295,10 @@ class Base_Workflow(metaclass=ABCMeta):
             dtype_str=self.test_chunked_workflow_process_vars["dtype_str"],
         )
         tgen: chunked_workflow_process_generator = self.test_generator.dataset  # type: ignore
+        self.prepare_chunked_outputs([tgen.writer])
 
         # Get parallel data shape is ZYX
-        _, z_dim, _, y_dim, x_dim = order_dimensions(
-            tgen.X_parallel_data.shape, self.cfg.DATA.TEST.INPUT_IMG_AXES_ORDER
-        )
+        _, z_dim, _, y_dim, x_dim = order_dimensions(tgen.X_parallel_data.shape, tgen.input_axes)
         self.parallel_data_shape = [z_dim, y_dim, x_dim]
 
         # The DistributedSampler behind this generator (shuffle=False, drop_last=False) pads its
@@ -2847,15 +3374,7 @@ class Base_Workflow(metaclass=ABCMeta):
             dist.barrier()
 
         tgen.close_open_files()
-
-        # Only after everyone finished writing, optionally convert to TIF on rank0
-        if self.cfg.TEST.BY_CHUNKS.SAVE_OUT_TIF:
-            if self.cfg.SYSTEM.NUM_GPUS > 1 and is_dist_avail_and_initialized():
-                dist.barrier()
-            if is_main_process():
-                tgen.save_parallel_data_as_tif()
-            if self.cfg.SYSTEM.NUM_GPUS > 1 and is_dist_avail_and_initialized():
-                dist.barrier()
+        self.finish_chunked_output(tgen.writer.path)
 
     def after_all_chunk_prediction_workflow_process_master_rank(self):
         """

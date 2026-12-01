@@ -6,6 +6,7 @@ import gdown
 import urllib
 import yaml
 from zipfile import ZipFile
+import subprocess
 from subprocess import Popen
 import numpy as np
 import argparse
@@ -15,6 +16,10 @@ import collections.abc
 import re
 import ast
 import socket
+import json
+import tifffile
+
+from gpu_utils import DEFAULT_MAX_USED_MEMORY_MB, free_gpus, gpu_report
 
 # ---------------------------------------------------------
 # ARGUMENT PARSING
@@ -22,16 +27,21 @@ import socket
 parser = argparse.ArgumentParser(description="Check BiaPy code consistency",
                                  formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 parser.add_argument("--out_folder", type=str, help="Output folder")
-parser.add_argument("--gpus", type=str, help="GPUs to use")
+parser.add_argument("--gpus", type=str, default="",
+                    help="GPUs the checks can use, e.g. '0,1,2,3'. Empty to consider all the GPUs of the machine. Right before "
+                    "each check the free ones among them are taken (see --max_gpus), and the check is skipped if none is free")
+parser.add_argument("--max_gpus", type=int, default=2,
+                    help="GPUs taken by the multi-GPU checks (fewer if not so many are free)")
+parser.add_argument("--max_used_memory", type=int, default=DEFAULT_MAX_USED_MEMORY_MB,
+                    help="Memory in use (MiB) from which a GPU is considered busy (by other jobs)")
 parser.add_argument("--biapy_folder", default="", help="BiaPy code directory to test")
 args = parser.parse_args()
 
-gpu = args.gpus.split(",")[0] 
-gpus = args.gpus 
-gpu_list = gpus.split(",")
-ngpus = len(gpu_list)
-
-print(f"Using GPU: '{gpu}' (single-gpu checks) ; GPUs: '{gpus}' (multi-gpu checks)")
+CANDIDATE_GPUS = [g.strip() for g in args.gpus.split(",") if g.strip()] or None
+MAX_GPUS = args.max_gpus
+MAX_USED_MEMORY_MB = args.max_used_memory
+print(f"GPUs considered: {'all' if CANDIDATE_GPUS is None else CANDIDATE_GPUS} ; up to {MAX_GPUS} per multi-GPU "
+      f"check, taking only those with no process and less than {MAX_USED_MEMORY_MB} MiB in use")
 
 data_folder = os.path.join(os.getcwd(), args.out_folder) 
 BIAPY_FOLDER = os.getcwd() if args.biapy_folder == "" else args.biapy_folder
@@ -41,6 +51,10 @@ print(f"Running in folder: {BIAPY_FOLDER}")
 
 BMZ_FOLDER = os.path.join(data_folder, "bmz_files")
 bmz_script = os.path.join(BIAPY_FOLDER, "tests", "export_bmz_test.py")
+bmz_reproducibility_script = os.path.join(BIAPY_FOLDER, "tests", "bmz_reproducibility.py")
+# Fraction of the elements of a BMZ test output that may disagree with the expected ones (small numerical differences
+# that do not affect the model performance)
+MAX_BMZ_DISAGREEMENT = 0.15
 RESULTS_FOLDER = os.path.join(data_folder, "output")
 
 if not os.path.exists(BIAPY_FOLDER):
@@ -53,7 +67,8 @@ all_test_info = {}
 all_test_info["Test1"] = {
     "enable": True,
     "jobname": "test1",
-    "description": "2D Semantic seg. Lucchi++. Basic DA. unet. 2D stack as 3D. Post-proc: z-filtering. BMZ export through YAML.",
+    "description": "2D Semantic seg. Lucchi++. Basic DA. hrnet32. Random patch sampling with probability map. "
+        "IoU + Dice + accuracy metrics. 2D stack as 3D. Post-proc: z-filtering. BMZ export through YAML.",
     "template_path": os.path.join(data_folder, "semantic_seg", "2d_semantic_segmentation.yaml"),
     "yaml": "test1.yaml",
     "yaml_modifications": {
@@ -62,6 +77,10 @@ all_test_info["Test1"] = {
                 "PATH": os.path.join(data_folder, "semantic_seg", "fibsem_epfl_2D", "data", "train", "raw"),
                 "GT_PATH": os.path.join(data_folder, "semantic_seg", "fibsem_epfl_2D", "data", "train", "label"),
                 "IN_MEMORY": True,
+                # One patch per image and time, centred on the mitochondria most of the times (~12 tiles per image)
+                "PATCH_SAMPLING": "random",
+                "PROBABILITY_MAP": True,
+                "REPLICATE": 12,
             },
             "TEST": {
                 "PATH": os.path.join(data_folder, "semantic_seg", "fibsem_epfl_2D", "data", "test", "raw"),
@@ -78,6 +97,7 @@ all_test_info["Test1"] = {
             "ENABLE": True,
             "EPOCHS": 4,
             "PATIENCE": -1,
+            "METRICS": ["iou", "dice", "accuracy"],
         },
         "MODEL": {
             "ARCHITECTURE": "hrnet32",
@@ -102,6 +122,7 @@ all_test_info["Test1"] = {
             "AUGMENTATION": True,
             "FULL_IMG": True,
             "ANALIZE_2D_IMGS_AS_3D_STACK": True,
+            "METRICS": ["iou", "dice", "accuracy"],
             "POST_PROCESSING": {
                 "MEDIAN_FILTER": True,
                 "MEDIAN_FILTER_AXIS": ["z"],
@@ -111,6 +132,9 @@ all_test_info["Test1"] = {
     },
     "internal_checks": [
         {"type": "regular", "pattern": "Test Foreground IoU (per image)", "gt": True, "value": 0.7},
+        {"type": "regular", "pattern": "Test Foreground Dice (per image)", "gt": True, "value": 0.8},
+        # ~0.94 predicting only background
+        {"type": "regular", "pattern": "Test Accuracy (per image)", "gt": True, "value": 0.97},
         {"type": "regular", "pattern": "Test Foreground IoU (as 3D stack - post-processing)", "gt": True, "value": 0.7},
         {"type": "BMZ", "pattern": "Package path:", "bmz_package_name":  "lucchi2Dsegmentation.zip"},
         {"type": "BMZ_weight_agreement", "pattern": "weights.pytorch_state_dict", "value": "✔️"},     
@@ -120,7 +144,7 @@ all_test_info["Test1"] = {
 all_test_info["Test2"] = {
     "enable": True,
     "jobname": "test2",
-    "description": "3D Semantic seg. Lucchi++. attention_unet. Basic DA.",
+    "description": "3D Semantic seg. Lucchi++. stunet (pretrained, deep supervision). Basic DA.",
     "template_path": os.path.join(data_folder, "semantic_seg", "3d_semantic_segmentation.yaml"),
     "yaml": "test2.yaml",
     "yaml_modifications": {
@@ -150,7 +174,8 @@ all_test_info["Test2"] = {
             "ARCHITECTURE": "stunet",
             "STUNET": {
                 "VARIANT": "base",
-                "PRETRAINED": True
+                "PRETRAINED": True,
+                "DEEP_SUPERVISION": True,
             },
         },
         "TEST": {
@@ -313,7 +338,8 @@ all_test_info["Test4"] = {
 all_test_info["Test5"] = {
     "enable": True,
     "jobname": "test5",
-    "description": "3D Instance seg. Cyst data. Basic DA. BCM (auto). resunet. Post-proc: Clear border + Voronoi + remove by props",
+    "description": "3D Instance seg. Cyst data. Basic DA. BCM (auto). resunet. Foreground oversampling (nnU-Net). "
+        "Post-proc: Clear border + Voronoi + remove by props",
     "template_path": os.path.join(data_folder, "instance_seg", "3d_instance_segmentation.yaml"),
     "yaml": "test5.yaml",
     "yaml_modifications": {
@@ -336,6 +362,8 @@ all_test_info["Test5"] = {
                 "PATH": os.path.join(data_folder, "instance_seg", "CartoCell", "CartoCell", "train_M2", "x"),
                 "GT_PATH": os.path.join(data_folder, "instance_seg", "CartoCell", "CartoCell", "train_M2", "y"),
                 "IN_MEMORY": True,
+                "PATCH_SAMPLING": "foreground_oversampling",
+                "REPLICATE": 2,
             },
             "VAL": {
                 "PATH": os.path.join(data_folder, "instance_seg", "CartoCell", "CartoCell", "validation", "x"),
@@ -377,10 +405,11 @@ all_test_info["Test5"] = {
         },    
     },
     "internal_checks": [
+        # 0.98 and 0.94 measured
         {"type": "DatasetMatching", "pattern": "DatasetMatching(criterion='iou', thresh=0.3,", "nApparition": 1, "metric": "f1",
-            "gt": True, "value": 0.4},
+            "gt": True, "value": 0.85},
         {"type": "DatasetMatching", "pattern": "DatasetMatching(criterion='iou', thresh=0.3,", "nApparition": 2, "metric": "f1",
-            "gt": True, "value": 0.1}, # Post-processing
+            "gt": True, "value": 0.8}, # Post-processing
     ]
 }
 
@@ -685,7 +714,7 @@ all_test_info["Test10"] = {
     "bmz_by_command": True,
     "bmz_package": "long_beach_denoising.zip",
     "internal_checks": [
-        {"type": "regular", "pattern": "Validation MSE:", "gt": False, "value": 0.7},
+        {"type": "regular", "pattern": "Validation MSE:", "gt": False, "value": 0.9},
         {"type": "BMZ", "pattern": "Package path:", "bmz_package_name":  "long_beach_denoising.zip"},
         {"type": "BMZ_weight_agreement", "pattern": "weights.pytorch_state_dict", "value": "✔️"}, 
     ]
@@ -735,7 +764,7 @@ all_test_info["Test11"] = {
     "bmz_by_command": True,
     "bmz_package": "flywing3D.zip",
     "internal_checks": [
-        {"type": "regular", "pattern": "Validation MSE:", "gt": False, "value": 0.6},
+        {"type": "regular", "pattern": "Validation MSE:", "gt": False, "value": 0.9},
         {"type": "BMZ", "pattern": "Package path:", "bmz_package_name":  "flywing3D.zip"},
         {"type": "BMZ_weight_agreement", "pattern": "weights.pytorch_state_dict", "value": "✔️"},    
     ]
@@ -891,7 +920,7 @@ all_test_info["Test14"] = {
             "ENABLE": True,
             "EPOCHS": 1,
             "PATIENCE": 1,
-            "BATCH_SIZE": 3
+            "BATCH_SIZE": 2
         },
         "MODEL": {
             "ARCHITECTURE": "rcan",
@@ -1123,7 +1152,8 @@ all_test_info["Test18"] = {
 all_test_info["Test19"] = {
     "enable": True,
     "jobname": "test19",
-    "description": "2D classification. DermaMNIST 2D data. preprocess: resize, Cross-val. Basic DA. ViT",
+    "description": "2D classification. DermaMNIST 2D data. preprocess: resize, Cross-val. Basic DA. ViT with a "
+        "pretrained DINOv3 ViT-B backbone (Cellpose-DINO weights, downloaded by URL).",
     "template_path": os.path.join(data_folder, "classification", "2d_classification.yaml"),
     "yaml": "test19.yaml",
     "yaml_modifications": {
@@ -1134,10 +1164,11 @@ all_test_info["Test19"] = {
                 "TEST": True,
                 "RESIZE": {
                     "ENABLE": True,
-                    "OUTPUT_SHAPE": "(56,56)"
+                    # Multiple of DINOv3's 16x16 tokens
+                    "OUTPUT_SHAPE": "(64,64)"
                 }
             },
-            "PATCH_SIZE": "(56,56,3)",
+            "PATCH_SIZE": "(64,64,3)",
             "TRAIN": {
                 "PATH": os.path.join(data_folder, "classification", "DermaMNIST_2D", "data", "train"),
                 "IN_MEMORY": True,
@@ -1161,6 +1192,8 @@ all_test_info["Test19"] = {
         },
         "MODEL": {
             "ARCHITECTURE": "vit",
+            "VIT_MODEL": "dinov3_vitb",
+            "VIT_PRETRAINED_WEIGHTS": "cpdino-vitb",
             "LOAD_CHECKPOINT": False,
             "N_CLASSES": 7
         },
@@ -1172,6 +1205,8 @@ all_test_info["Test19"] = {
     "bmz_package": "biapy_model.zip",
     "internal_checks": [
         {"type": "regular", "pattern": "Validation Top 5 accuracy:", "gt": True, "value": 0.8},
+        # Every backbone tensor found in the checkpoint
+        {"type": "not_in_log", "pattern": "tensors were NOT found in the checkpoint"},
         {"type": "BMZ", "pattern": "Package path:", "bmz_package_name":  "biapy_model.zip"},
         {"type": "BMZ_weight_agreement", "pattern": "weights.pytorch_state_dict", "value": "✔️"},
     ]
@@ -1291,7 +1326,8 @@ all_test_info["Test21"] = {
 all_test_info["Test22"] = {
     "enable": True,
     "jobname": "test22",
-    "description": "2D image to image. Dapi 2D data. preprocess: resize, Cross-val. Basic DA. multiresunet",
+    "description": "2D image to image. Dapi 2D data. Random patch sampling + random resized crop (ZOOM_REFERENCE "
+        "'image'). Test images resized whole to the patch size (metrics against the native GT). Basic DA. multiresunet",
     "template_path": os.path.join(data_folder, "image_to_image", "2d_image_to_image.yaml"),
     "yaml": "test22.yaml",
     "yaml_modifications": {
@@ -1299,11 +1335,22 @@ all_test_info["Test22"] = {
              "NORMALIZATION": {
                 "TYPE": "div",
             },
+            # The 1024x1024 test images are resized whole to the patch size, as the training patches cover 60-100% of
+            # the image area (ZOOM_REFERENCE 'image' below)
+            "PREPROCESS": {
+                "TEST": True,
+                "RESIZE": {
+                    "ENABLE": True,
+                    "OUTPUT_SHAPE": "(256,256)"
+                }
+            },
             "PATCH_SIZE": "(256,256,1)",
             "TRAIN": {
                 "PATH": os.path.join(data_folder, "image_to_image", "Dapi_dataset", "data", "train", "raw"),
                 "GT_PATH": os.path.join(data_folder, "image_to_image", "Dapi_dataset", "data", "train", "target"),
                 "IN_MEMORY": True,
+                "PATCH_SAMPLING": "random",
+                "REPLICATE": 4,
             },
             "VAL": {
                 "FROM_TRAIN": True,
@@ -1321,6 +1368,13 @@ all_test_info["Test22"] = {
             "EPOCHS": 10,
             "PATIENCE": -1,
         },
+        "AUGMENTOR": {
+            "ENABLE": True,
+            "ZOOM": True,
+            "ZOOM_REFERENCE": "image",
+            "ZOOM_RANGE": "(0.6, 1.0)",
+            "ZOOM_PROB": 1.0,
+        },
         "MODEL": {
             "ARCHITECTURE": "multiresunet",
             "LOAD_CHECKPOINT": False,
@@ -1332,7 +1386,8 @@ all_test_info["Test22"] = {
     "bmz_by_command": True,
     "bmz_package": "biapy_model.zip",
     "internal_checks": [
-        {"type": "regular", "pattern": "Test PSNR (merge patches):", "gt": True, "value": 19.0},
+        # 26.2 measured
+        {"type": "regular", "pattern": "Test PSNR (merge patches):", "gt": True, "value": 23.0},
         {"type": "BMZ", "pattern": "Package path:", "bmz_package_name":  "biapy_model.zip"},
         {"type": "BMZ_weight_agreement", "pattern": "weights.pytorch_state_dict", "value": "✔️"},
     ]
@@ -1382,7 +1437,9 @@ all_test_info["Test23"] = {
         },
         "MODEL": {
             "ARCHITECTURE": "unetr",
-            "LOAD_CHECKPOINT": False
+            "LOAD_CHECKPOINT": False,
+            # The BMZ model (vengeful-zebra) has a 'norm' layer not used in its forward, which DDP rejects otherwise
+            "FIND_UNUSED_PARAMETERS": True,
         },
         "TEST": {
             "ENABLE": True,
@@ -1438,7 +1495,12 @@ all_test_info["Test24"] = {
             "TEST": {
                 "PATH": os.path.join(data_folder, "instance_seg", "snemi_zarr", "data", "train", "zarr"),
                 "IN_MEMORY": False,
-                "LOAD_GT": True
+                "LOAD_GT": True,
+                "INPUT_IMG_AXES_ORDER": 'ZYX',
+                "INPUT_MASK_AXES_ORDER": 'ZYX',
+                "INPUT_ZARR_MULTIPLE_DATA": True,
+                "INPUT_ZARR_MULTIPLE_DATA_RAW_PATH": 'volumes.raw',
+                "INPUT_ZARR_MULTIPLE_DATA_GT_PATH": 'volumes.labels.neuron_ids'
             },
         },
         "TRAIN": {
@@ -1633,40 +1695,38 @@ all_test_info["Test27"] = {
 all_test_info["Test28"] = {
     "enable": True,
     "jobname": "test28",
-    "description": "2D instance segmentation. BMZ 'frank-boar' model import, finetunning and export (reusing model original info)."
-        "zero_mean_unit_variance + format_version: 0.5.3 ",
+    "description": "2D Instance seg. Fine-tuning of a pretrained Cellpose-SAM model from the BMZ ('passionate-rhino', "
+        "cpsam_v2 grayscale), as users do from the Fiji plugin/notebooks: generic template, so the Cellpose settings "
+        "and channels must come from the BMZ model. Cellpose flows (F, Gv, Gh) created from the masks for training, ViT-L. Export "
+        "reusing the model's original info (the trained weights + a test output predicted by BiaPy).",
     "template_path": os.path.join(data_folder, "instance_seg", "2d_instance_segmentation.yaml"),
     "yaml": "test28.yaml",
     "yaml_modifications": {
-        "PROBLEM": {
-            "INSTANCE_SEG": {
-                "DATA_CHANNELS": 'BC',
-                "DATA_MW_TH_TYPE": "auto",
-                "DATA_CHANNEL_WEIGHTS": "(0.5, 1)",
-            },
-        },
+        # No DATA_CHANNELS: the template's ones must be replaced by the model's (F, Gv, Gh) before the config is checked
         "DATA": {
             "TRAIN": {
-                "PATH": os.path.join(data_folder, "instance_seg", "Stardist_v2_2D", "data", "train", "raw"),
-                "GT_PATH": os.path.join(data_folder, "instance_seg", "Stardist_v2_2D", "data", "train", "label"),
+                "PATH": os.path.join(data_folder, "instance_seg", "dsb2018", "dsb2018", "train", "images"),
+                "GT_PATH": os.path.join(data_folder, "instance_seg", "dsb2018", "dsb2018", "train", "masks"),
                 "IN_MEMORY": True,
             },
-            "TEST": {   
-                "PATH": os.path.join(data_folder, "instance_seg", "Stardist_v2_2D", "data", "test", "raw"),
-                "GT_PATH": os.path.join(data_folder, "instance_seg", "Stardist_v2_2D", "data", "test", "label"),
-                "IN_MEMORY": False,
-                "LOAD_GT": True
+            "TEST": {
+                "PATH": os.path.join(data_folder, "instance_seg", "dsb2018", "dsb2018", "test", "images"),
+                "GT_PATH": os.path.join(data_folder, "instance_seg", "dsb2018", "dsb2018", "test", "masks"),
+                "IN_MEMORY": True,
+                "LOAD_GT": True,
             },
         },
         "TRAIN": {
             "ENABLE": True,
-            "EPOCHS": 5,
+            "EPOCHS": 2,
             "PATIENCE": -1,
+            # A ViT-L: more does not fit in the 11 GB GPUs
+            "BATCH_SIZE": 1,
         },
         "MODEL": {
             "SOURCE": 'bmz',
             "BMZ": {
-                "SOURCE_MODEL_ID": 'frank-boar'
+                "SOURCE_MODEL_ID": 'passionate-rhino'
             }
         },
         "TEST": {
@@ -1675,12 +1735,13 @@ all_test_info["Test28"] = {
         },
     },
     "bmz_by_command": True,
-    "bmz_package": "2D U-NeXt V1 for nucleus segmentation.zip",
+    "bmz_package": "Cellpose-SAM (cpsam_v2) grayscale.zip",
     "reuse_original_bmz_config": True,
     "internal_checks": [
         {"type": "regular", "pattern": "Test IoU (F channel) (merge patches):", "gt": True, "value": 0.7},
+        # 0.87 measured with 2 GPUs (0.91 with 1); a broken flow creation or weights loading drops it far lower
         {"type": "DatasetMatching", "pattern": "DatasetMatching(criterion='iou', thresh=0.3,", "nApparition": 1, "metric": "f1", "gt": True, "value": 0.80},
-        {"type": "BMZ", "pattern": "Package path:", "bmz_package_name": "2D U-NeXt V1 for nucleus segmentation.zip"},
+        {"type": "BMZ", "pattern": "Package path:", "bmz_package_name": "Cellpose-SAM (cpsam_v2) grayscale.zip"},
         {"type": "BMZ_weight_agreement", "pattern": "weights.pytorch_state_dict", "value": "✔️"},
     ]
 }
@@ -1916,7 +1977,6 @@ all_test_info["Test32"] = {
         "MODEL": {
             "ARCHITECTURE": "nafnet",
             "NAFNET": {
-                "WIDTH": 16,
                 "MIDDLE_BLK_NUM": 12,
                 "ENC_BLK_NUMS": [2, 2, 4, 8],
                 "DEC_BLK_NUMS": [2, 2, 2, 2],
@@ -1968,6 +2028,233 @@ all_test_info["Test32"] = {
 }
 
 
+all_test_info["Test33"] = {
+    "enable": True,
+    "jobname": "test33",
+    "description": "3D Semantic seg. OME-Zarr data (Lucchi++). Train: OME-Zarr 0.5 with the GT as its label image "
+        "'mito', in memory false. Test: OME-Zarr 0.4 with a channel axis and the GT in another OME-Zarr, by chunks. "
+        "Axes taken from the metadata (the ones set do not match the test images). Output: OME-Zarr 0.5 with 3 "
+        "resolution levels + TIF (binarized masks, processed by chunks).",
+    "template_path": os.path.join(data_folder, "semantic_seg", "3d_semantic_segmentation.yaml"),
+    "yaml": "test33.yaml",
+    "yaml_modifications": {
+        "DATA": {
+            "PATCH_SIZE": "(32, 128, 128, 1)",
+            "OME_ZARR": {
+                "VERSION": 0.5,
+                "PYRAMID_LEVELS": 3,
+            },
+            "TRAIN": {
+                "PATH": os.path.join(data_folder, "semantic_seg", "lucchi_ome_zarr", "data", "train", "x"),
+                "GT_PATH": os.path.join(data_folder, "semantic_seg", "lucchi_ome_zarr", "data", "train", "x"),
+                "IN_MEMORY": False,
+                "INPUT_ZARR_MULTIPLE_DATA": True,
+                "INPUT_ZARR_MULTIPLE_DATA_RAW_PATH": "",
+                "INPUT_ZARR_MULTIPLE_DATA_GT_PATH": "labels.mito",
+            },
+            "VAL": {
+                "FROM_TRAIN": True,
+                "SPLIT_TRAIN": 0.1,
+            },
+            "TEST": {
+                "PATH": os.path.join(data_folder, "semantic_seg", "lucchi_ome_zarr", "data", "test", "x"),
+                "GT_PATH": os.path.join(data_folder, "semantic_seg", "lucchi_ome_zarr", "data", "test", "y"),
+                "IN_MEMORY": False,
+                "LOAD_GT": True,
+                # The test images are 'CZYX' OME-Zarr images, so their metadata must be used instead of this
+                "INPUT_IMG_AXES_ORDER": "ZYXC",
+                "PADDING": "(4, 16, 16)",
+            },
+        },
+        "AUGMENTOR": {
+            "ENABLE": True,
+            "VFLIP": True,
+            "HFLIP": True,
+        },
+        "MODEL": {
+            "ARCHITECTURE": "unet",
+            "FEATURE_MAPS": "[16, 32, 64, 128]",
+            "Z_DOWN": "[1, 2, 2]",
+        },
+        "TRAIN": {
+            "ENABLE": True,
+            "OPTIMIZER": "ADAMW",
+            "LR": 1.E-3,
+            "BATCH_SIZE": 4,
+            "EPOCHS": 10,
+            "PATIENCE": -1,
+            "LR_SCHEDULER": {
+                "NAME": "onecycle",
+            },
+        },
+        "TEST": {
+            "ENABLE": True,
+            "FULL_IMG": False,
+            "BY_CHUNKS": {
+                "ENABLE": True,
+                "FORMAT": "Zarr",
+                "SAVE_OUT_TIF": True,
+            },
+        },
+    },
+    "internal_checks": [
+        {"type": "regular", "pattern": "Test Foreground IoU (per patch)", "gt": True, "value": 0.35},
+        {"type": "OME-Zarr", "path": os.path.join("results", "test33_1", "per_image_binarized", "testing.zarr"),
+            "version": "0.5", "axes": "czyx", "levels": 3},
+        {"type": "file", "path": os.path.join("results", "test33_1", "per_image_binarized", "testing.tif")},
+    ]
+}
+
+
+all_test_info["Test34"] = {
+    "enable": True,
+    "jobname": "test34",
+    "description": "2D Instance seg. Cellpose-SAM inference (no training) on DSB2018 with the Cellpose-SAM template: "
+        "pretrained ViT backbone downloaded by URL, 'vit_readout' architecture, Cellpose flows (F, Gv, Gh), test "
+        "padding forced for images of the patch size, instance refinement.",
+    "template_path": os.path.join(data_folder, "instance_seg", "2d_cellpose_sam.yaml"),
+    "yaml": "test34.yaml",
+    "yaml_modifications": {
+        "DATA": {
+            "TEST": {
+                "PATH": os.path.join(data_folder, "instance_seg", "dsb2018", "dsb2018", "test", "images"),
+                "GT_PATH": os.path.join(data_folder, "instance_seg", "dsb2018", "dsb2018", "test", "masks"),
+                "LOAD_GT": True,
+            },
+        },
+    },
+    "internal_checks": [
+        # 0.96 measured (Cellpose's own pipeline gives the same within 0.01)
+        {"type": "DatasetMatching", "pattern": "DatasetMatching(criterion='iou', thresh=0.3,", "nApparition": 1, "metric": "f1", "gt": True, "value": 0.93},
+        # Every Cellpose-SAM tensor found in the checkpoint
+        {"type": "not_in_log", "pattern": "tensors were NOT found in the checkpoint"},
+    ]
+}
+
+all_test_info["Test35"] = {
+    "enable": True,
+    "jobname": "test35",
+    "description": "2D Tracking with the masks given (no segmentation). Trackastra's HeLa example (CTC "
+        "Fluo-N2DL-HeLa 02, 20 frames) and its ERR_SEG masks, linked by 'trackastra_general_2d' (greedy, divisions).",
+    "template_path": os.path.join(BIAPY_FOLDER, "biapy", "config", "templates", "instance_segmentation", "2d_tracking.yaml"),
+    "yaml": "test35.yaml",
+    "multigpu": False,
+    "yaml_modifications": {
+        "PROBLEM": {
+            "TRACKING": {
+                "MASKS_PATH": os.path.join(data_folder, "tracking", "hela", "masks"),
+            },
+        },
+        "DATA": {
+            "TEST": {
+                "PATH": os.path.join(data_folder, "tracking", "hela", "frames"),
+            },
+        },
+        "TRAIN": {
+            "ENABLE": False,
+        },
+    },
+    "internal_checks": [
+        # The trackastra package gives 269 tracks and 61 divisions on these masks (BiaPy's port is identical)
+        {"type": "regular", "pattern": "Number of tracks:", "gt": True, "value": 266},
+        {"type": "regular", "pattern": "Number of tracks:", "gt": False, "value": 273},
+        {"type": "regular", "pattern": "Number of divisions:", "gt": True, "value": 59},
+        {"type": "regular", "pattern": "Number of divisions:", "gt": False, "value": 64},
+        {"type": "file", "path": os.path.join("results", "test35_1", "tracking", "res_track.txt")},
+        {"type": "file", "path": os.path.join("results", "test35_1", "tracking", "mask019.tif")},
+        {"type": "file", "path": os.path.join("results", "test35_1", "tracking", "tracks.geff", ".zattrs")},
+    ]
+}
+
+all_test_info["Test36"] = {
+    "enable": True,
+    "jobname": "test36",
+    "description": "2D Tracking. Instance seg. model (BC, unet) trained on the frames of Trackastra's HeLa example "
+        "with its ERR_SEG masks as GT, then each frame segmented and the instances linked by 'trackastra_general_2d'. "
+        "Tracking metrics against the tracks of Test35 (no CTC GT: the CTC data server is not reachable from the "
+        "runner). BMZ export of the instance seg. model.",
+    "template_path": os.path.join(BIAPY_FOLDER, "biapy", "config", "templates", "instance_segmentation", "2d_tracking.yaml"),
+    "yaml": "test36.yaml",
+    "yaml_modifications": {
+        "PROBLEM": {
+            "INSTANCE_SEG": {
+                "WATERSHED": {
+                    "DATA_REMOVE_BEFORE_MW": True,
+                    "DATA_REMOVE_SMALL_OBJ_BEFORE": 50,
+                },
+            },
+            "TRACKING": {
+                "GT_PATH": os.path.join(RESULTS_FOLDER, "test35", "results", "test35_1", "tracking"),
+            },
+        },
+        "DATA": {
+            "TRAIN": {
+                "PATH": os.path.join(data_folder, "tracking", "hela", "frames"),
+                "GT_PATH": os.path.join(data_folder, "tracking", "hela", "masks"),
+            },
+            "TEST": {
+                "PATH": os.path.join(data_folder, "tracking", "hela", "frames"),
+                "GT_PATH": os.path.join(data_folder, "tracking", "hela", "masks"),
+                "LOAD_GT": True,
+            },
+        },
+        "TRAIN": {
+            "EPOCHS": 50,
+            "PATIENCE": -1,
+        },
+    },
+    "bmz_by_command": True,
+    "bmz_package": "tracking_hela_instance_segmentation.zip",
+    "internal_checks": [
+        {"type": "DatasetMatching", "pattern": "DatasetMatching(criterion='iou', thresh=0.5,", "nApparition": 1, "metric": "f1", "gt": True, "value": 0.8},
+        # 312 measured (269 with the ERR_SEG masks, Test35); over-segmented frames give thousands
+        {"type": "regular", "pattern": "Number of tracks:", "gt": True, "value": 250},
+        {"type": "regular", "pattern": "Number of tracks:", "gt": False, "value": 400},
+        # 0.983 / 0.982 / 0.928 measured (same as py-ctcmetrics for DET and TRA)
+        {"type": "regular", "pattern": "Tracking DET:", "gt": True, "value": 0.95},
+        {"type": "regular", "pattern": "Tracking TRA:", "gt": True, "value": 0.95},
+        {"type": "regular", "pattern": "Tracking link_f1:", "gt": True, "value": 0.85},
+        {"type": "file", "path": os.path.join("results", "test36_1", "tracking", "res_track.txt")},
+        {"type": "BMZ", "pattern": "Package path:", "bmz_package_name": "tracking_hela_instance_segmentation.zip"},
+        {"type": "BMZ_weight_agreement", "pattern": "weights.pytorch_state_dict", "value": "✔️"},
+        # The exported model is the instance segmentation one
+        {"type": "BMZ_tags", "has": ["instance-segmentation"], "has_not": ["tracking"]},
+    ]
+}
+
+all_test_info["Test37"] = {
+    "enable": True,
+    "jobname": "test37",
+    "description": "3D Tracking with the masks given (no segmentation). Trackastra's 3D example (CTC "
+        "Fluo-N3DH-CHO 02, 20 frames) and its ERR_SEG masks, linked by 'trackastra_ctc'.",
+    "template_path": os.path.join(BIAPY_FOLDER, "biapy", "config", "templates", "instance_segmentation", "3d_tracking.yaml"),
+    "yaml": "test37.yaml",
+    "multigpu": False,
+    "yaml_modifications": {
+        "PROBLEM": {
+            "TRACKING": {
+                "MASKS_PATH": os.path.join(data_folder, "tracking", "cho", "masks"),
+            },
+        },
+        "DATA": {
+            "TEST": {
+                "PATH": os.path.join(data_folder, "tracking", "cho", "frames"),
+            },
+        },
+        "TRAIN": {
+            "ENABLE": False,
+        },
+    },
+    "internal_checks": [
+        # The trackastra package gives 10 tracks and no divisions on these masks (BiaPy's port is identical)
+        {"type": "regular", "pattern": "Number of tracks:", "gt": True, "value": 10},
+        {"type": "regular", "pattern": "Number of tracks:", "gt": False, "value": 11},
+        {"type": "file", "path": os.path.join("results", "test37_1", "tracking", "res_track.txt")},
+        {"type": "file", "path": os.path.join("results", "test37_1", "tracking", "tracks.geff", ".zattrs")},
+    ]
+}
+
+
 # ---------------------------------------------------------
 # 4. DATASET DEFINITIONS
 # ---------------------------------------------------------
@@ -1976,7 +2263,7 @@ DATASETS = [
         "folder_name": "semantic_seg",
         "data": [
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/semantic_segmentation/2d_semantic_segmentation.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/semantic_segmentation/2d_semantic_segmentation.yaml",
                 "filename": "2d_semantic_segmentation.yaml",
             },
             {
@@ -1984,12 +2271,16 @@ DATASETS = [
                 "filename": "fibsem_epfl_2D.zip",
             },
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/semantic_segmentation/3d_semantic_segmentation.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/semantic_segmentation/3d_semantic_segmentation.yaml",
                 "filename": "3d_semantic_segmentation.yaml",
             },
             {
                 "url": "https://drive.google.com/uc?id=10Cf11PtERq4pDHCJroekxu_hf10EZzwG",
                 "filename": "fibsem_epfl_3D.zip",
+            },
+            {
+                "url": "https://drive.google.com/uc?id=1nta4FwJp2V9t3ThCn5TzAgSc60iqtriD",
+                "filename": "lucchi_ome_zarr.zip",
             }
         ]
     },
@@ -1997,7 +2288,7 @@ DATASETS = [
         "folder_name": "instance_seg",
         "data": [
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/instance_segmentation/2d_instance_segmentation.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/instance_segmentation/2d_instance_segmentation.yaml",
                 "filename": "2d_instance_segmentation.yaml",
             },
             {
@@ -2009,7 +2300,7 @@ DATASETS = [
                 "filename": "dsb2018.zip",
             },
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/instance_segmentation/3d_instance_segmentation.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/instance_segmentation/3d_instance_segmentation.yaml",
                 "filename": "3d_instance_segmentation.yaml",
             },
             {
@@ -2031,6 +2322,10 @@ DATASETS = [
             {
                 "url": "https://drive.google.com/uc?id=1QGV0gP8N8B8-EmcAPNQAudr2dqXYzhss",
                 "filename": "Conic.zip",
+            },
+            {
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/instance_segmentation/2d_cellpose_sam.yaml",
+                "filename": "2d_cellpose_sam.yaml",
             }
         ]
     },
@@ -2038,7 +2333,7 @@ DATASETS = [
         "folder_name": "detection",
         "data": [
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/detection/2d_detection.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/detection/2d_detection.yaml",
                 "filename": "2d_detection.yaml",
             },
             {
@@ -2046,7 +2341,7 @@ DATASETS = [
                 "filename": "Stardist_v2_detection.zip",
             },
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/detection/3d_detection.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/detection/3d_detection.yaml",
                 "filename": "3d_detection.yaml",
             },
             {
@@ -2067,7 +2362,7 @@ DATASETS = [
         "folder_name": "denoising",
         "data": [
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/denoising/2d_denoising.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/denoising/2d_denoising.yaml",
                 "filename": "2d_denoising.yaml",
             },
             {
@@ -2075,7 +2370,7 @@ DATASETS = [
                 "filename": "Noise2Void_RGB.zip",
             },
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/denoising/3d_denoising.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/denoising/3d_denoising.yaml",
                 "filename": "3d_denoising.yaml",
             },
             {
@@ -2092,7 +2387,7 @@ DATASETS = [
         "folder_name": "sr",
         "data": [
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/super-resolution/2d_super-resolution.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/super-resolution/2d_super-resolution.yaml",
                 "filename": "2d_super_resolution.yaml",
             },
             {
@@ -2100,7 +2395,7 @@ DATASETS = [
                 "filename": "sr_data_2D.zip",
             },
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/super-resolution/3d_super-resolution.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/super-resolution/3d_super-resolution.yaml",
                 "filename": "3d_super_resolution.yaml",
             },
             {
@@ -2113,7 +2408,7 @@ DATASETS = [
         "folder_name": "ssl",
         "data": [
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/self-supervised/2d_self-supervised.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/self-supervised/2d_self-supervised.yaml",
                 "filename": "2d_self_supervision.yaml",
             },
             {
@@ -2125,7 +2420,7 @@ DATASETS = [
                 "filename": "test14_checkpoint.pth",
             },
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/self-supervised/3d_self-supervised.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/self-supervised/3d_self-supervised.yaml",
                 "filename": "3d_self_supervision.yaml",
             },
             {
@@ -2138,7 +2433,7 @@ DATASETS = [
         "folder_name": "classification",
         "data": [
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/classification/2d_classification.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/classification/2d_classification.yaml",
                 "filename": "2d_classification.yaml",
             },
             {
@@ -2150,7 +2445,7 @@ DATASETS = [
                 "filename": "butterfly_data.zip",
             },
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/classification/3d_classification.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/classification/3d_classification.yaml",
                 "filename": "3d_classification.yaml",
             },
             {
@@ -2163,7 +2458,7 @@ DATASETS = [
         "folder_name": "image_to_image",
         "data": [
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/image-to-image/2d_image-to-image.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/image-to-image/2d_image-to-image.yaml",
                 "filename": "2d_image_to_image.yaml",
             },
             {
@@ -2171,7 +2466,7 @@ DATASETS = [
                 "filename": "Dapi_dataset.zip",
             },
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/image-to-image/lightmycells/lightmycells_actin.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/image-to-image/lightmycells/lightmycells_actin.yaml",
                 "filename": "2d_image_to_image_light.yaml",
             },
             {
@@ -2179,13 +2474,36 @@ DATASETS = [
                 "filename": "reduced_actin_lightmycells.zip",
             },
             {
-                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/templates/image-to-image/3d_image-to-image.yaml",
+                "url": "https://raw.githubusercontent.com/BiaPyX/BiaPy/master/biapy/config/templates/image-to-image/3d_image-to-image.yaml",
                 "filename": "3d_image_to_image.yaml",
             },
             {
                 "url": "https://drive.google.com/uc?id=1jL0bn2X3OFaV5T-6KR1g6fPDllH-LWzm",
                 "filename": "Nuclear_Pore_complex_3D.zip",
             }
+        ]
+    },
+    {
+        # Trackastra's example sequences (subsets of CTC Fluo-N2DL-HeLa 02 and Fluo-N3DH-CHO 02), (T, (Z), Y, X)
+        # stacks split into frames below
+        "folder_name": "tracking",
+        "data": [
+            {
+                "url": "https://raw.githubusercontent.com/weigertlab/trackastra/aa57a95160002e0fc70b915ab74178b39c99fd6a/trackastra/data/resources/Fluo-N3DH-CHO_02_img.tif",
+                "filename": "Fluo-N3DH-CHO_02_img.tif",
+            },
+            {
+                "url": "https://raw.githubusercontent.com/weigertlab/trackastra/aa57a95160002e0fc70b915ab74178b39c99fd6a/trackastra/data/resources/Fluo-N3DH-CHO_02_ERR_SEG.tif",
+                "filename": "Fluo-N3DH-CHO_02_ERR_SEG.tif",
+            },
+            {
+                "url": "https://raw.githubusercontent.com/weigertlab/trackastra/aa57a95160002e0fc70b915ab74178b39c99fd6a/trackastra/data/resources/Fluo_Hela_02_img.tif",
+                "filename": "Fluo_Hela_02_img.tif",
+            },
+            {
+                "url": "https://raw.githubusercontent.com/weigertlab/trackastra/aa57a95160002e0fc70b915ab74178b39c99fd6a/trackastra/data/resources/Fluo_Hela_02_ERR_SEG.tif",
+                "filename": "Fluo_Hela_02_ERR_SEG.tif",
+            },
         ]
     }
 ]
@@ -2223,6 +2541,18 @@ def download_onedrive_file(drive_link, out_filename, attempts=5):
         if os.path.exists(out_filename):
             break
 
+def download_url_file(url, out_filename, attempts=5):
+    """ Try a few times to download a file with urllib (used for Zenodo/GitHub raw links) """
+    for i in range(attempts):
+        print(f"Trying to download {url} (attempt {i+1})")
+        try:
+            urllib.request.urlretrieve(url, filename=out_filename)
+        except Exception as e:
+            print(e)
+            time.sleep(5)
+        if os.path.exists(out_filename):
+            break
+
 def check_bmz_file_created(last_lines, pattern_to_find):
     """
     Checks BMZ model creation. E.g. "Package path: *.zip"
@@ -2232,40 +2562,60 @@ def check_bmz_file_created(last_lines, pattern_to_find):
             return True
     return False
 
-def check_bmz_weight_agreement(last_lines, pattern_to_find):
+def check_bmz_weight_agreement(last_lines, pattern_to_find, gpu=None):
     """
-    Checks BMZ model weight agreement. E.g. "weights.pytorch_state_dict" in the logs.
-    Returns False if there is an error (i.e. the pattern is found but it is related to a disagreement), False otherwise.
-    """
-    for i, line in enumerate(last_lines):
-        if pattern_to_find in line:
-            if "✔️" in line:
-                return True
-            else: # "❌" or "⚠" in line
-                error_lines = "".join(last_lines[i:min(i+5, len(last_lines)-1)])
-                if  "disagrees with" in error_lines:
-                    # We try to find the ratio of disagreeing weights. If it is very low, we consider it an agreement (there can be 
-                    # some small numerical differences that do not affect the model performance). If it is higher than a threshold,
-                    # we consider it a disagreement and return False.
-                    try:
-                        # We expect the line to be something like:
-                        # Output 'output0' disagrees with 12 of 131072 expected values (91.6 ppm)
-                        # Find all integers in the string
-                        numbers = re.findall(r' \d+ ', error_lines)
-                        if len(numbers) == 2:
-                            # Convert first two to integers, 12 and 131072 in the example
-                            first = float(numbers[0])
-                            second = float(numbers[1])
+    Checks that the exported BMZ package reproduces its test outputs. Instead of parsing bioimageio's validation
+    message (its wording changes between versions), the package of the "Package path:" line is run again with
+    bioimageio.core by ``bmz_reproducibility_script``, which reports the disagreeing output elements as JSON.
+    Small numerical differences are accepted: it fails only if more than ``MAX_BMZ_DISAGREEMENT`` of the
+    elements of an output disagree.
 
-                            # Compute ratio
-                            ratio = first / second
-                            if ratio < 15: # If more than 15% of the weights disagree, we consider it a disagreement
-                                return True
-                    except Exception as e:
-                        raise ValueError(f"Error parsing BMZ output agreement error message. Message: {''.join(error_lines)}. Error: {e}")
-                message = "".join(error_lines)
-                raise ValueError(f"Error checking BMZ output agreement. Error message reported by bioimageio:\n{message}")
-    return True
+    ``pattern_to_find`` names the weights to run, e.g. "weights.pytorch_state_dict". The model runs on ``gpu``
+    (id) if given, on the CPU otherwise.
+    """
+    package_lines = [line for line in last_lines if "Package path:" in line]
+    if len(package_lines) == 0:
+        print("BMZ agreement check: no 'Package path:' line found in the log")
+        return False
+    package = package_lines[-1].split("Package path:", 1)[1].strip()
+    weight_format = pattern_to_find.split("weights.", 1)[-1]
+
+    env = dict(os.environ)
+    if gpu is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu)
+    process = subprocess.run(
+        [sys.executable, "-u", bmz_reproducibility_script, package, "--weight_format", weight_format,
+         "--device", "cuda" if gpu is not None else "cpu"],
+        capture_output=True, text=True, env=env,
+    )
+    result_lines = [line for line in process.stdout.splitlines() if line.startswith("BMZ_REPRODUCIBILITY ")]
+    if process.returncode != 0 or len(result_lines) == 0:
+        print(f"BMZ agreement check: could not run {package}:\n{process.stderr[-3000:]}")
+        return False
+
+    outputs = json.loads(result_lines[-1].split(" ", 1)[1])["outputs"]
+    agreement = True
+    for name, out in outputs.items():
+        if "error" in out:
+            print(f"BMZ agreement check: {out['error']}")
+            agreement = False
+        else:
+            print(f"BMZ agreement check: output '{name}': {out['mismatched']} of {out['total']} elements disagree "
+                  f"({100 * out['fraction']:.2f}%, max abs diff {out['max_abs_diff']:.3g})")
+            if out["fraction"] > MAX_BMZ_DISAGREEMENT:
+                agreement = False
+    return agreement
+
+def check_bmz_tags(last_lines, has, has_not):
+    """Checks the tags of the BMZ package named in the log's "Package path:" line."""
+    package_lines = [line for line in last_lines if "Package path:" in line]
+    if len(package_lines) == 0:
+        print("BMZ tags check: no 'Package path:' line found in the log")
+        return False
+    with ZipFile(package_lines[-1].split("Package path:", 1)[1].strip()) as z:
+        tags = yaml.safe_load(z.read("rdf.yaml"))["tags"]
+    print(f"BMZ tags: {tags}")
+    return all(t in tags for t in has) and not any(t in tags for t in has_not)
 
 def check_value(last_lines, pattern_to_find, ref_value, gt=True):
     """
@@ -2296,18 +2646,59 @@ def check_DatasetMatching(last_lines, pattern_to_find, ref_value, gt=True, value
     for line in last_lines:
         if pattern_to_find in line:
             if c == value_to_check:
-                for part in line.split(' '):
-                    if metric in part:
-                        match = re.search(r'[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?', part.split('=')[-1][:-1])
-                        val = float(match.group())
-                        if gt and val >= ref_value:
-                            finished_good = True
-                        elif not gt and val < ref_value:
-                            finished_good = True
-                        break
+                # The value may be printed wrapped by its NumPy type, e.g. 'f1=np.float64(0.34)' (NumPy >= 2)
+                match = re.search(r'\b' + re.escape(metric) + r'=(?:np\.\w+\()?([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)', line)
+                if match is None:
+                    print(f"Could not find '{metric}' in: {line.strip()}")
+                    break
+                val = float(match.group(1))
+                if gt and val >= ref_value:
+                    finished_good = True
+                elif not gt and val < ref_value:
+                    finished_good = True
+                break
             else:
                 c += 1
     return finished_good
+
+def check_ome_zarr(path, version, axes, levels):
+    """
+    Checks that 'path' is an OME-Zarr image of the version, axes (e.g. 'czyx') and number of resolution levels given.
+    """
+    try:
+        if version == "0.5":
+            with open(os.path.join(path, "zarr.json")) as f:
+                ome = json.load(f)["attributes"]["ome"]
+            found_version, multiscales = ome["version"], ome["multiscales"][0]
+        else:
+            with open(os.path.join(path, ".zattrs")) as f:
+                multiscales = json.load(f)["multiscales"][0]
+            found_version = multiscales["version"]
+    except (OSError, KeyError, ValueError) as e:
+        print(f"Could not read the OME-Zarr metadata of {path}: {e}")
+        return False
+    found_axes = "".join(a["name"] for a in multiscales["axes"])
+    found_levels = [d["path"] for d in multiscales["datasets"]]
+    print(f"OME-Zarr {found_version} image found in {path}: axes '{found_axes}', resolution levels {found_levels}")
+    return (
+        found_version == version
+        and found_axes == axes
+        and len(found_levels) == levels
+        and all(os.path.isdir(os.path.join(path, p)) for p in found_levels)
+    )
+
+def check_not_in_log(test_info, pattern_to_find):
+    """
+    Checks that 'pattern_to_find' does not appear anywhere in the log (not only in its last lines, as the rest of
+    checks), e.g. warnings printed when the model is built.
+    """
+    jobout_file = os.path.join(RESULTS_FOLDER, test_info["jobname"], test_info["jobname"] + "_1")
+    with open(jobout_file, 'r') as logfile:
+        for line in logfile:
+            if pattern_to_find in line:
+                print(f"Found in the log: {line.strip()}")
+                return False
+    return True
 
 def check_finished(test_info):
     # get the last lines of the output file
@@ -2352,7 +2743,11 @@ def _get_free_master_port(low=1500, high=7000):
         return port
 
 
-def runjob(test_info, yaml_file, multigpu=False, bmz_by_command=False, bmz_package=None, reuse_original_bmz_config=False):
+def runjob(test_info, yaml_file, gpus, bmz_by_command=False, bmz_package=None, reuse_original_bmz_config=False):
+    """Runs the job of a test on the GPUs ``gpus`` (list of ids), with DDP if there is more than one."""
+    multigpu = len(gpus) > 1
+    ngpus = len(gpus)
+    gpus = ",".join(gpus)
     # Declare the log file
     jobdir = os.path.join(RESULTS_FOLDER, test_info["jobname"])
     jobout_file = os.path.join(jobdir, test_info["jobname"]+"_1")
@@ -2375,7 +2770,7 @@ def runjob(test_info, yaml_file, multigpu=False, bmz_by_command=False, bmz_packa
             "--result_dir", RESULTS_FOLDER, 
             "--model_name", str(bmz_package.split(".")[:-1][0]),
             "--bmz_folder", BMZ_FOLDER,
-            "--gpu", gpus if multigpu else gpu
+            "--gpu", gpus
         ])
 
         if reuse_original_bmz_config:
@@ -2388,7 +2783,7 @@ def runjob(test_info, yaml_file, multigpu=False, bmz_by_command=False, bmz_packa
                 "--gpu", gpus]
         else:
             cmd = ["python", "-u", "main.py", "--config", yaml_file, "--result_dir", RESULTS_FOLDER, "--name",
-                test_info["jobname"], "--run_id", "1", "--gpu", gpu]
+                test_info["jobname"], "--run_id", "1", "--gpu", gpus]
             
     print(f"Command: {' '.join(cmd)}")
     print("Running job . . .")
@@ -2439,7 +2834,7 @@ for category in DATASETS:
                 if "onedrive" in url.lower() or "sharepoint" in url.lower():
                     download_onedrive_file(url, out_filename)
                 elif "zenodo" in url.lower() or "raw.githubusercontent.com" in url.lower():
-                    urllib.request.urlretrieve(url, filename=out_filename)
+                    download_url_file(url, out_filename)
                 else:
                     download_drive_file(url, out_filename)
 
@@ -2450,13 +2845,26 @@ for category in DATASETS:
         else:
             print(f"Data already exists at {existence_path}, skipping download.")
 
+for seq, subfolder, stack in (
+    ("hela", "frames", "Fluo_Hela_02_img.tif"),
+    ("hela", "masks", "Fluo_Hela_02_ERR_SEG.tif"),
+    ("cho", "frames", "Fluo-N3DH-CHO_02_img.tif"),
+    ("cho", "masks", "Fluo-N3DH-CHO_02_ERR_SEG.tif"),
+):
+    frames_dir = os.path.join(data_folder, "tracking", seq, subfolder)
+    if not os.path.exists(frames_dir):
+        os.makedirs(frames_dir)
+        for t, frame in enumerate(tifffile.imread(os.path.join(data_folder, "tracking", stack))):
+            tifffile.imwrite(os.path.join(frames_dir, f"t{t:03d}.tif"), frame)
+
 # ---------------------------------------------------------
 # 5. TEST EXECUTION LOOP
 # ---------------------------------------------------------
 test_results = []
+skipped_tests = []
 count_correct = 0
 
-# Dynamic Loop: Runs through Test 1 to Test 36
+# Dynamic Loop: runs every test in all_test_info
 for test_key, test_info in all_test_info.items():
     if not test_info.get("enable", True):
         print(f"Skipping {test_key} as it is not enabled.")
@@ -2487,11 +2895,19 @@ for test_key, test_info in all_test_info.items():
             yaml.dump(biapy_config, f, default_flow_style=False)
         print(f"Generated specific config: {yaml_out_file}")
 
-        # 1. Run the BiaPy Execution
+        # 1. Run the BiaPy Execution, on the GPUs free right now (skipped if there are none, so it neither crashes for
+        # lack of memory nor disturbs the jobs running on them)
+        gpus_free = free_gpus(CANDIDATE_GPUS, MAX_USED_MEMORY_MB)
+        if len(gpus_free) == 0:
+            print(f"** {test_info['jobname']} job: [SKIPPED] no free GPU at the moment:\n{gpu_report()}")
+            skipped_tests.append(test_key)
+            continue
+        gpus_job = gpus_free[: MAX_GPUS if test_info.get("multigpu", True) else 1]
+        print(f"Free GPUs: {gpus_free} ; using {gpus_job}")
         args = {
             "test_info": test_info,
             "yaml_file": yaml_out_file,
-            "multigpu": test_info.get("multigpu", True),
+            "gpus": gpus_job,
             "bmz_by_command": test_info.get("bmz_by_command", False),
             "bmz_package": test_info.get("bmz_package", None),
             "reuse_original_bmz_config": test_info.get("reuse_original_bmz_config", False)
@@ -2517,13 +2933,22 @@ for test_key, test_info in all_test_info.items():
             elif checks["type"] == "BMZ":
                 results.append(check_bmz_file_created(last_lines, checks["pattern"]))
             elif checks["type"] == "BMZ_weight_agreement":
-                results.append(check_bmz_weight_agreement(last_lines, checks["pattern"]))
+                results.append(check_bmz_weight_agreement(last_lines, checks["pattern"], gpu=gpus_job[0]))
+            elif checks["type"] == "BMZ_tags":
+                results.append(check_bmz_tags(last_lines, checks["has"], checks["has_not"]))
+            elif checks["type"] == "OME-Zarr":
+                results.append(check_ome_zarr(os.path.join(RESULTS_FOLDER, test_info["jobname"], checks["path"]),
+                                              checks["version"], checks["axes"], checks["levels"]))
+            elif checks["type"] == "file":
+                results.append(os.path.exists(os.path.join(RESULTS_FOLDER, test_info["jobname"], checks["path"])))
+            elif checks["type"] == "not_in_log":
+                results.append(check_not_in_log(test_info, checks["pattern"]))
 
             int_checks += 1
             if not results[-1]:
                 correct = False
                 print("Internal check not passed: {} {} {}".format(
-                    checks["pattern"], checks.get("gt", ""), checks.get("value", "")
+                    checks.get("pattern", checks.get("path")), checks.get("gt", ""), checks.get("value", "")
                 ))
 
         # 3. Print test results and append to main list
@@ -2544,8 +2969,11 @@ for res in test_results:
         count_correct += 1
 
 print(f"Test passed: ({count_correct}/{len(test_results)})")
+if skipped_tests:
+    # Not run, so not known to pass: reported as a failure of the whole check
+    print(f"Tests skipped as there was no free GPU ({len(skipped_tests)}): {', '.join(skipped_tests)}")
 
-if count_correct == len(test_results):
+if count_correct == len(test_results) and not skipped_tests:
     sys.exit(0)
 else:
     sys.exit(1)

@@ -60,12 +60,13 @@ def normalize_image(
                 - ``div``: normalize the image by dividing it by a value. The value can be either 255 or 65535 depending on the maximum 
                   value of the image or the maximum and minimum values of the image if `div_using_max_and_scale` is `True`.
                 - ``scale_range``: normalize the image by using the following operation: ``results = ((x - x_min)/(x_max - x_min)) * (out_max - out_min)``. 
-                  In this case, the values used to do the normalization are computed from the data itself.
+                  ``x_min``/``x_max`` are the data's min/max, or its ``scale_range_lower_perc``/``scale_range_upper_perc`` percentiles (no clipping).
                 - ``zero_mean_unit_variance``: apply zero-mean, unit-variance normalization to the image.
             * ``percentile_clip``, bool: whether to apply percentile clipping to the image before applying the normalization. If True, the values used for clipping
                 will be computed from the data itself by using the percentiles specified in `per_lower_bound` and `per_upper_bound` or the values specified in 
                 `lower_bound_val` and `upper_bound_val`.
             * ``out_dtype``, str: output dtype to convert the image to after applying the normalization. Expected values are: 'uint8', 'uint16' or 'float32'.
+            * ``scale_range_lower_perc``/``scale_range_upper_perc``, float, optional: percentiles mapped to 0 and 1 by ``scale_range``. Default: 0/100.
             * For ``zero_mean_unit_variance`` type, expected keys are:
                 - ``mean``, list of float or single float: mean to use in the normalization. If a single float is provided, it will be used for all channels. 
                   If None, the mean of the data will be used.
@@ -83,6 +84,11 @@ def normalize_image(
     assert "out_dtype" in norm_module, "'out_dtype' key should be in 'norm_module' dict"
 
     orig_dtype = str(img.dtype)
+    # Capture before the float cast below.
+    orig_was_integer = (
+        (isinstance(img, torch.Tensor) and not torch.is_floating_point(img))
+        or (isinstance(img, np.ndarray) and np.issubdtype(img.dtype, np.integer))
+    )
     new_norm_info = {
         "type": norm_module["type"],
         "percentile_clip": norm_module["percentile_clip"],
@@ -175,35 +181,68 @@ def normalize_image(
         if not isinstance(img, np.floating):
             img = img.astype(np.float32)
 
+    # Voxels equal to 'ignore_value' in 'ignore_channels' are excluded from the statistics and left untouched
+    ignore_value = norm_module.get("ignore_value", None)
+    ignore_channels = set(norm_module.get("ignore_channels", [])) if ignore_value is not None else set()
+    if ignore_value is not None:
+        new_norm_info["ignore_value"] = ignore_value
+        new_norm_info["ignore_channels"] = sorted(ignore_channels)
+
     # Do the normalization channel by channel to be able to store the normalization information for each channel separately in the norm_info dict
     for c in range(img.shape[-1]):
         new_norm_info["per_channel_info"][f"{c}"] = {}
+        keep = None
+        data = img[..., c]
+        if c in ignore_channels:
+            keep = data != ignore_value
+            data = data[keep]
+            if data.shape[0] == 0:  # all ignored: dummy stats, channel left as is
+                keep = None
+                data = data.new_zeros(1) if isinstance(data, torch.Tensor) else np.zeros(1, dtype=img.dtype)
+
         if norm_module["percentile_clip"]:
-            img[..., c], x_lwr, x_upr = percentile_clip( # type: ignore
-                img[..., c], 
+            data, x_lwr, x_upr = percentile_clip( # type: ignore
+                data,
                 per_lower_bound=per_lower_bound,
                 per_upper_bound=per_upper_bound,
-                lower_bound_val=lower_bound_val[c] if lower_bound_val is not None else None, 
+                lower_bound_val=lower_bound_val[c] if lower_bound_val is not None else None,
                 upper_bound_val=upper_bound_val[c] if upper_bound_val is not None else None,
                 apply_norm=apply_norm
             )
             new_norm_info["per_channel_info"][f"{c}"]["lower_bound_val"] = x_lwr
             new_norm_info["per_channel_info"][f"{c}"]["upper_bound_val"] = x_upr
-        
+
+        # Stats on clipped data, as applying them clips first
+        stats_data = data
+        if norm_module["percentile_clip"] and not apply_norm:
+            stats_data = data.clamp(x_lwr, x_upr) if isinstance(data, torch.Tensor) else np.clip(data, x_lwr, x_upr)
+
         if norm_module["type"] in ["div", "scale_range"]:
-            img[..., c], max_val, min_val = norm_range01( # type: ignore
-                img[..., c],
+            c_max_val = max_val_to_div[c] if max_val_to_div is not None else None
+            c_min_val = min_val_to_div[c] if min_val_to_div is not None else None
+            lower_perc = norm_module.get("scale_range_lower_perc", 0)
+            upper_perc = norm_module.get("scale_range_upper_perc", 100)
+            if norm_module["type"] == "scale_range" and c_max_val is None and (lower_perc, upper_perc) != (0, 100):
+                if isinstance(stats_data, torch.Tensor):
+                    c_min_val = float(torch_percentile(stats_data, lower_perc))
+                    c_max_val = float(torch_percentile(stats_data, upper_perc))
+                else:
+                    c_min_val = float(np.percentile(stats_data, lower_perc))
+                    c_max_val = float(np.percentile(stats_data, upper_perc))
+            out, max_val, min_val = norm_range01( # type: ignore
+                stats_data,
                 div_using_max_and_scale=(norm_module["type"] == "scale_range"),
-                max_val_to_div = max_val_to_div[c] if max_val_to_div is not None else None,
-                min_val_to_div = min_val_to_div[c] if min_val_to_div is not None else None,
-                apply_norm=apply_norm
+                max_val_to_div = c_max_val,
+                min_val_to_div = c_min_val,
+                apply_norm=apply_norm,
+                orig_was_integer=orig_was_integer,
             )
             new_norm_info["per_channel_info"][f"{c}"]["min_val_to_div"] = min_val
             new_norm_info["per_channel_info"][f"{c}"]["max_val_to_div"] = max_val
 
         elif norm_module["type"] == "zero_mean_unit_variance":
-            img[..., c], used_mean, used_std = zero_mean_unit_variance_normalization( # type: ignore
-                img[..., c], 
+            out, used_mean, used_std = zero_mean_unit_variance_normalization( # type: ignore
+                stats_data,
                 mean=mean[c] if mean is not None else None,
                 std=std[c] if std is not None else None,
                 apply_norm=apply_norm
@@ -211,12 +250,33 @@ def normalize_image(
             new_norm_info["per_channel_info"][f"{c}"]["mean"] = used_mean
             new_norm_info["per_channel_info"][f"{c}"]["std"] = used_std
 
+        if apply_norm:
+            data = out
+
+        if c not in ignore_channels:
+            img[..., c] = data
+        elif keep is not None:
+            img[..., c][keep] = data
+
     if isinstance(img, np.ndarray):
         img = img.astype(torch_numpy_dtype_dict[norm_module["out_dtype"]][1])
     else:
         img = img.to(torch_numpy_dtype_dict[norm_module["out_dtype"]][0])
 
     return img, new_norm_info
+
+def target_norm_is_fixed(target_norm: Dict) -> bool:
+    """Whether a target normalization uses fixed stats (so it can be undone) instead of per-image ones."""
+    if target_norm["type"] == "zero_mean_unit_variance":
+        return target_norm["mean"][0] != -1
+    return target_norm["percentile_clip"] and target_norm["lower_bound_val"][0] != -1
+
+def gt_stats_norm_module(norm_module: Dict) -> Dict:
+    """Normalization config to compute each GT's stats with: the target one if it is per image."""
+    override = norm_module.get("target_norm_override")
+    if override is not None and not target_norm_is_fixed(override):
+        return override
+    return norm_module
 
 def resolve_fixed_norm_info(
     norm_module: Dict,
@@ -226,13 +286,13 @@ def resolve_fixed_norm_info(
     """
     Build a ``norm_info`` dict (the kind ``normalize_image`` returns) from fixed config values only, no
     image needed. Used for ``DATA.NORMALIZATION.TARGET`` so predictions can be un-normalized at test time
-    without a ground truth. Only ``'zero_mean_unit_variance'`` is supported.
+    without a ground truth.
 
     Parameters
     ----------
     norm_module : dict
-        Normalization config with fixed (non -1) ``mean``/``std``, and, if ``percentile_clip`` is True,
-        fixed ``lower_bound_val``/``upper_bound_val``.
+        Normalization config with fixed (non -1) ``mean``/``std`` (``zero_mean_unit_variance``) or fixed
+        ``lower_bound_val``/``upper_bound_val`` (``scale_range``/``div``, ``percentile_clip`` required True).
 
     num_channels : int
         Number of channels to resolve ``per_channel_info`` for.
@@ -245,23 +305,8 @@ def resolve_fixed_norm_info(
     dict
         ``norm_info`` dict, usable with ``undo_image_norm``.
     """
-    assert norm_module["type"] == "zero_mean_unit_variance", (
-        "'resolve_fixed_norm_info' only supports 'zero_mean_unit_variance' normalization, got "
-        f"'{norm_module['type']}'. Add support there first if you need a fixed-value 'div'/'scale_range' target."
-    )
-
-    mean_cfg = norm_module.get("mean", [-1.0])
-    std_cfg = norm_module.get("std", [-1.0])
-    assert mean_cfg[0] != -1 and std_cfg[0] != -1, (
-        "'DATA.NORMALIZATION.TARGET.ZERO_MEAN_UNIT_VAR.MEAN_VAL'/'STD_VAL' must be set to fixed values "
-        "(not left at -1) when 'DATA.NORMALIZATION.TARGET.ENABLE' is True: a per-image adaptive mean/std "
-        "computed from the ground truth cannot be recovered at test time without the ground truth."
-    )
-    means = mean_cfg if len(mean_cfg) > 1 else [float(mean_cfg[0])] * num_channels
-    stds = std_cfg if len(std_cfg) > 1 else [float(std_cfg[0])] * num_channels
-    assert len(means) == num_channels and len(stds) == num_channels, (
-        "'MEAN_VAL'/'STD_VAL' must have either one value (applied to every channel) or exactly "
-        f"'num_channels' ({num_channels}) values."
+    assert norm_module["type"] in ("zero_mean_unit_variance", "scale_range", "div"), (
+        f"'resolve_fixed_norm_info' does not support normalization type '{norm_module['type']}'."
     )
 
     percentile_clip = bool(norm_module.get("percentile_clip", False))
@@ -284,12 +329,42 @@ def resolve_fixed_norm_info(
         "out_dtype": norm_module.get("out_dtype", "float32"),
         "per_channel_info": {},
     }
-    for c in range(num_channels):
-        entry = {"mean": means[c], "std": stds[c]}
-        if percentile_clip:
-            entry["lower_bound_val"] = lows[c]
-            entry["upper_bound_val"] = highs[c]
-        norm_info["per_channel_info"][str(c)] = entry
+
+    if norm_module["type"] == "zero_mean_unit_variance":
+        mean_cfg = norm_module.get("mean", [-1.0])
+        std_cfg = norm_module.get("std", [-1.0])
+        assert mean_cfg[0] != -1 and std_cfg[0] != -1, (
+            "'DATA.NORMALIZATION.TARGET.ZERO_MEAN_UNIT_VAR.MEAN_VAL'/'STD_VAL' must be set to fixed values "
+            "(not left at -1) when 'DATA.NORMALIZATION.TARGET.ENABLE' is True: a per-image adaptive mean/std "
+            "computed from the ground truth cannot be recovered at test time without the ground truth."
+        )
+        means = mean_cfg if len(mean_cfg) > 1 else [float(mean_cfg[0])] * num_channels
+        stds = std_cfg if len(std_cfg) > 1 else [float(std_cfg[0])] * num_channels
+        assert len(means) == num_channels and len(stds) == num_channels, (
+            "'MEAN_VAL'/'STD_VAL' must have either one value (applied to every channel) or exactly "
+            f"'num_channels' ({num_channels}) values."
+        )
+        for c in range(num_channels):
+            entry = {"mean": means[c], "std": stds[c]}
+            if percentile_clip:
+                entry["lower_bound_val"] = lows[c]
+                entry["upper_bound_val"] = highs[c]
+            norm_info["per_channel_info"][str(c)] = entry
+    else:  # 'scale_range' / 'div'
+        assert percentile_clip, (
+            "'DATA.NORMALIZATION.TARGET.PERC_CLIP.ENABLE' must be True with fixed "
+            "'LOWER_VALUE'/'UPPER_VALUE' when 'DATA.NORMALIZATION.TARGET.TYPE' is 'scale_range'/'div': "
+            "those fixed bounds double as the fixed 'min_val_to_div'/'max_val_to_div' used to undo the "
+            "0-1 scaling at test time, since an adaptive per-image min/max cannot be recovered from the "
+            "ground truth at test time."
+        )
+        for c in range(num_channels):
+            norm_info["per_channel_info"][str(c)] = {
+                "lower_bound_val": lows[c],
+                "upper_bound_val": highs[c],
+                "min_val_to_div": lows[c],
+                "max_val_to_div": highs[c],
+            }
 
     return norm_info
 
@@ -579,6 +654,7 @@ def norm_range01(
     min_val_to_div: int | float | None,
     apply_norm: bool = True,
     eps: float = 1e-6,
+    orig_was_integer: Optional[bool] = None,
 ) -> Tuple[NDArray | torch.Tensor, float, float]:
     """
     Normalize given data by dividing it by a value.
@@ -608,6 +684,10 @@ def norm_range01(
         Small value to add to the denominator to prevent division by zero when normalizing by using the
         maximum and minimum values of the data.
 
+    orig_was_integer : bool, optional
+        Whether the source data was of integer type. Needed when the caller has already cast ``data`` to
+        float (as :func:`normalize_image` does). If ``None``, it is inferred from ``data``'s dtype.
+
     Returns
     -------
     data : 3D/4D Numpy array or torch.Tensor
@@ -630,14 +710,12 @@ def norm_range01(
     if _is_binary_channel(data):
         return data, 1.0, 0.0
 
-    # Capture this before the cast below, which would otherwise erase it: an originally-integer
-    # array (uint8/uint16) is raw pixel data and must always be divided by 255/65535 below, even
-    # if a particular dim sample happens to have a low max. Only a source that was *already*
-    # floating-point can plausibly be pre-normalized data.
-    orig_was_integer = (
-        (isinstance(data, torch.Tensor) and not torch.is_floating_point(data))
-        or (isinstance(data, np.ndarray) and np.issubdtype(data.dtype, np.integer))
-    )
+    # Integer sources are raw pixels: never treated as already in [0, 1].
+    if orig_was_integer is None:
+        orig_was_integer = (
+            (isinstance(data, torch.Tensor) and not torch.is_floating_point(data))
+            or (isinstance(data, np.ndarray) and np.issubdtype(data.dtype, np.integer))
+        )
 
     # Changing dtype to floating tensor
     if isinstance(data, torch.Tensor):
@@ -808,11 +886,12 @@ def undo_norm_range01(
 
     max_val_to_div = [norm_info["per_channel_info"][str(c)].get("max_val_to_div", None) for c in range(data.shape[-1])]
     min_val_to_div = [norm_info["per_channel_info"][str(c)].get("min_val_to_div", None) for c in range(data.shape[-1])]
+    scale = [max_val_to_div[c] - min_val_to_div[c] for c in range(data.shape[-1])]
 
     if isinstance(data, np.ndarray):
-        return (data * max_val_to_div) + min_val_to_div
+        return (data * scale) + min_val_to_div
     else:
-        return (data * torch.tensor(max_val_to_div, device=data.device)) + torch.tensor(min_val_to_div, device=data.device)
+        return (data * torch.tensor(scale, device=data.device)) + torch.tensor(min_val_to_div, device=data.device)
 
 def undo_zero_mean_unit_variance_normalization(
     data: NDArray | torch.Tensor,

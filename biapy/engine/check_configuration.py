@@ -11,12 +11,12 @@ import re
 import warnings
 import numpy as np
 import collections
-from typing import Dict
+from typing import Dict, List
 from yacs.config import CfgNode as CN
 
 from biapy.utils.misc import get_checkpoint_path, os_walk_clean
 from biapy.data.data_manipulation import check_value
-from biapy.data.pre_processing import instance_channel_needs_regen
+from biapy.data.pre_processing import instance_channel_needs_regen, is_skoots_channel_set
 from biapy.data.post_processing.tta import TTA_GROUPS
 from biapy.config import Config
 
@@ -63,13 +63,6 @@ def check_configuration(cfg, jobname, check_data_paths=True):
         )
         assert len(cfg.TEST.EVAL_BORDER_CROP) == dim_count, (
             "'TEST.EVAL_BORDER_CROP' needs to be of " f"{dim_count} dimension"
-        )
-
-    if cfg.DATA.RESOLUTION_NORM.ENABLE:
-        yx_target = cfg.DATA.RESOLUTION_NORM.TARGET_RESOLUTION[-2:]
-        assert len(cfg.DATA.RESOLUTION_NORM.TARGET_RESOLUTION) == 3 and all(v > 0 for v in yx_target), (
-            "'DATA.RESOLUTION_NORM.TARGET_RESOLUTION' must be a (z,y,x) tuple with positive y,x values "
-            "when 'DATA.RESOLUTION_NORM.ENABLE' is True"
         )
 
     # Adjust overlap and padding in the default setting if it was not set
@@ -134,7 +127,7 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 if "R" in instance_channels:
                     opts.extend(["PROBLEM.INSTANCE_SEG.INSTANCE_CREATION_PROCESS", "stardist"])
                     inst_creation_process = "stardist"
-                if "Gv" in instance_channels:
+                elif "Gv" in instance_channels:
                     opts.extend(["PROBLEM.INSTANCE_SEG.INSTANCE_CREATION_PROCESS", "gradient-flow"])
                     inst_creation_process = "gradient-flow"
                 elif "E_offset" in instance_channels:
@@ -143,6 +136,11 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 elif "A" in instance_channels:
                     opts.extend(["PROBLEM.INSTANCE_SEG.INSTANCE_CREATION_PROCESS", "agglomeration"])
                     inst_creation_process = "agglomeration"
+                elif cfg.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ENABLE and is_skoots_channel_set(
+                    instance_channels, 3 if cfg.PROBLEM.NDIM == "3D" else 2
+                ):
+                    opts.extend(["PROBLEM.INSTANCE_SEG.INSTANCE_CREATION_PROCESS", "skoots"])
+                    inst_creation_process = "skoots"
                 else:
                     opts.extend(["PROBLEM.INSTANCE_SEG.INSTANCE_CREATION_PROCESS", "watershed"])
                     inst_creation_process = "watershed"
@@ -340,6 +338,15 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 if cfg.PROBLEM.INSTANCE_SEG.WATERSHED.GROWTH_MASK_CHANNELS == []:
                     growth_mask_channels = ["F"]
                     growth_mask_channel_ths = ["auto"]
+            elif set(instance_channels) == {"B", "P"}:
+                if cfg.PROBLEM.INSTANCE_SEG.WATERSHED.SEED_CHANNELS == []:
+                    seed_channels = ["P", "B"]
+                    seed_channels_thresh = ["auto", "auto"]
+                if cfg.PROBLEM.INSTANCE_SEG.WATERSHED.TOPOGRAPHIC_SURFACE_CHANNEL == "":
+                    topo_surface_ch = "B"
+                if cfg.PROBLEM.INSTANCE_SEG.WATERSHED.GROWTH_MASK_CHANNELS == []:
+                    growth_mask_channels = ["B"]
+                    growth_mask_channel_ths = ["auto"]
             elif set(instance_channels) == {"A"}:
                 if cfg.PROBLEM.INSTANCE_SEG.WATERSHED.SEED_CHANNELS == []:
                     seed_channels = ["A"]
@@ -495,22 +502,28 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                             f"'H'/'V'/'Z' group {hvz_with_opts}. These channels always share the same settings — "
                             f"configure only one of them and the values will be propagated to the rest."
                         )
-                if hvz_with_opts:
+                _hvz_skel = hvz_with_opts and dst[hvz_with_opts[0]].get("type", "centroid") == "skeleton"
+                if _hvz_skel and cfg.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ENABLE:
+                    # SKOOTS offsets, validated with the membrane repair loss below
+                    resolved_hvz = dict(dst[hvz_with_opts[0]])
+                elif hvz_with_opts:
                     source_ch = hvz_with_opts[0]
-                    assert [k for k in dst[source_ch] if k not in ["norm", "act"]] == [], (
-                        f"PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS for channel '{source_ch}' can only have 'norm' and 'act' keys"
-                        " ('mask_values' is no longer accepted: foreground masking is derived automatically)"
+                    assert [k for k in dst[source_ch] if k not in ["norm", "act", "type"]] == [], (
+                        f"PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS for channel '{source_ch}' can only have 'norm', 'act' "
+                        "and 'type' keys ('mask_values' is no longer accepted: foreground masking is derived automatically)"
                     )
-                    norm = dst[source_ch].get("norm", True)
-                    act = dst[source_ch].get("act", "")
-                else:
-                    norm = True
-                    act = ""
-                # H/V/Z hold signed displacements (centroid = 0), so the activation must keep negative
-                # values: 'linear' by default, 'tanh' when the [-1, 1] range should be enforced.
-                if act == "":
-                    act = "linear"
-                resolved_hvz = {"norm": norm, "act": act}
+                    if dst[source_ch].get("type", "centroid") != "centroid":
+                        raise ValueError(
+                            f"PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS for channel '{source_ch}': 'type' can only be "
+                            "'centroid' in INSTANCE_SEG ('skeleton' is only supported with "
+                            "PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR)"
+                        )
+                if not (_hvz_skel and cfg.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ENABLE):
+                    norm = dst[hvz_with_opts[0]].get("norm", True) if hvz_with_opts else True
+                    act = dst[hvz_with_opts[0]].get("act", "") if hvz_with_opts else ""
+                    # H/V/Z hold signed displacements (centroid = 0), so the activation must keep negative
+                    # values: 'linear' by default, 'tanh' when the [-1, 1] range should be enforced.
+                    resolved_hvz = {"norm": norm, "act": act or "linear"}
                 for ch in hvz_chs_present:
                     dst[ch] = resolved_hvz.copy()
 
@@ -620,14 +633,15 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             # A — pixel/voxel affinities (fixed: removed invalid 'mode')
             if "A" in chs:
                 if "A" in dst:
-                    assert [x for x in dst["A"].keys() if x not in ["z_affinities", "y_affinities", "x_affinities", "widen_borders"]] == [], (
-                        "PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS for channel 'A' can only have 'z_affinities', 'y_affinities', 'x_affinities' and 'widen_borders' keys"
+                    assert [x for x in dst["A"].keys() if x not in ["z_affinities", "y_affinities", "x_affinities", "widen_borders", "units"]] == [], (
+                        "PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS for channel 'A' can only have 'z_affinities', 'y_affinities', 'x_affinities', 'widen_borders' and 'units' keys"
                     )
                 dst["A"] = {
                     "z_affinities": dst.get("A", {}).get("z_affinities", [1]),
                     "y_affinities": dst.get("A", {}).get("y_affinities", [1]),
                     "x_affinities": dst.get("A", {}).get("x_affinities", [1]),
                     "widen_borders": dst.get("A", {}).get("widen_borders", 1),
+                    "units": dst.get("A", {}).get("units", "voxel"),  # 'voxel' or 'physical_nm'
                 }
                 # # If you want the SNEMI3D setup, uncomment:
                 # dst["A"] = {
@@ -1029,7 +1043,7 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             raise ValueError("'TEST.POST_PROCESSING.DET_WATERSHED_FIRST_DILATION' needs to be a list")
         if any(y == -1 for y in cfg.TEST.POST_PROCESSING.DET_WATERSHED_FIRST_DILATION):
             raise ValueError(
-                "Please set 'TEST.POST_PROCESSING.DET_WATERSHED_FIRST_DILATION' when using 'TEST.POST_PROCESSING.DET_WATERSHED_FIRST_DILATION'"
+                "Please set 'TEST.POST_PROCESSING.DET_WATERSHED_FIRST_DILATION' when using 'TEST.POST_PROCESSING.DET_WATERSHED'"
             )
         if len(cfg.TEST.POST_PROCESSING.DET_WATERSHED_FIRST_DILATION) != dim_count:
             raise ValueError(
@@ -1173,11 +1187,11 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                         )
                     if (
                         cfg.TEST.POST_PROCESSING.MEASURE_PROPERTIES.REMOVE_BY_PROPERTIES.PROPS[i][j]
-                        in ["circularity", "elongation"]
+                        == "circularity"
                         and cfg.PROBLEM.NDIM != "2D"
                     ):
                         raise ValueError(
-                            "'circularity' or 'elongation' properties can only be measured in 2D images. Delete them from 'TEST.POST_PROCESSING.MEASURE_PROPERTIES.REMOVE_BY_PROPERTIES.PROPS'. "
+                            "'circularity' property can only be measured in 2D images. Delete it from 'TEST.POST_PROCESSING.MEASURE_PROPERTIES.REMOVE_BY_PROPERTIES.PROPS'. "
                             "'circularity'-kind property in 3D is 'sphericity'"
                         )
                     if (
@@ -1267,6 +1281,34 @@ def check_configuration(cfg, jobname, check_data_paths=True):
         "IMAGE_TO_IMAGE",
     ], "PROBLEM.TYPE not in ['SEMANTIC_SEG', 'INSTANCE_SEG', 'CLASSIFICATION', 'DETECTION', 'DENOISING', 'SUPER_RESOLUTION', 'SELF_SUPERVISED', 'IMAGE_TO_IMAGE']"
 
+    if cfg.PROBLEM.TRACKING.ENABLE:
+        from biapy.models.trackastra import PRETRAINED_TRACKASTRA
+
+        if cfg.PROBLEM.TYPE != "INSTANCE_SEG":
+            raise ValueError("'PROBLEM.TRACKING.ENABLE' requires 'PROBLEM.TYPE' = 'INSTANCE_SEG'")
+        if cfg.PROBLEM.TRACKING.LINKER_MODEL not in PRETRAINED_TRACKASTRA:
+            raise ValueError(f"'PROBLEM.TRACKING.LINKER_MODEL' must be one of {list(PRETRAINED_TRACKASTRA)}")
+        if cfg.PROBLEM.NDIM == "3D" and cfg.PROBLEM.TRACKING.LINKER_MODEL == "trackastra_general_2d":
+            raise ValueError("'PROBLEM.TRACKING.LINKER_MODEL' = 'trackastra_general_2d' is 2D only, use 'trackastra_ctc' in 3D")
+        if cfg.TEST.BY_CHUNKS.ENABLE:
+            raise ValueError("'TEST.BY_CHUNKS.ENABLE' can not be used with 'PROBLEM.TRACKING.ENABLE'")
+        if check_data_paths and cfg.PROBLEM.TRACKING.GT_PATH and not os.path.isdir(cfg.PROBLEM.TRACKING.GT_PATH):
+            raise ValueError(f"'PROBLEM.TRACKING.GT_PATH' not found: {cfg.PROBLEM.TRACKING.GT_PATH}")
+        if cfg.PROBLEM.INSTANCE_SEG.TYPE != "regular":
+            raise ValueError("'PROBLEM.TRACKING.ENABLE' requires 'PROBLEM.INSTANCE_SEG.TYPE' = 'regular'")
+        if not cfg.TEST.ENABLE:
+            raise ValueError("'PROBLEM.TRACKING.ENABLE' requires 'TEST.ENABLE', as the linking is done in the test phase")
+        if cfg.TEST.ANALIZE_2D_IMGS_AS_3D_STACK:
+            raise ValueError("'TEST.ANALIZE_2D_IMGS_AS_3D_STACK' can not be used with 'PROBLEM.TRACKING.ENABLE'")
+        if cfg.PROBLEM.TRACKING.MASKS_PATH:
+            if check_data_paths and not os.path.isdir(cfg.PROBLEM.TRACKING.MASKS_PATH):
+                raise ValueError(f"'PROBLEM.TRACKING.MASKS_PATH' not found: {cfg.PROBLEM.TRACKING.MASKS_PATH}")
+            if cfg.TRAIN.ENABLE or cfg.MODEL.BMZ.EXPORT.ENABLE:
+                raise ValueError(
+                    "'TRAIN.ENABLE' and 'MODEL.BMZ.EXPORT.ENABLE' must be False when 'PROBLEM.TRACKING.MASKS_PATH' is "
+                    "set, as no model is used"
+                )
+
     if cfg.PROBLEM.NDIM == "3D" and cfg.TEST.FULL_IMG:
         print(
             "WARNING: TEST.FULL_IMG == True while using PROBLEM.NDIM == '3D'. As 3D images are usually 'huge'"
@@ -1286,13 +1328,24 @@ def check_configuration(cfg, jobname, check_data_paths=True):
         if set_test_metrics:
             opts.extend(["TEST.METRICS", ["iou"]])
 
+        seg_metric_options = ["iou", "dice", "accuracy"]
         assert len(cfg.TRAIN.METRICS) == 0 or all(
-            [True if x.lower() in ["iou"] else False for x in cfg.TRAIN.METRICS]
-        ), f"'TRAIN.METRICS' needs to be 'iou' in {cfg.PROBLEM.TYPE} workflow"
+            [True if x.lower() in seg_metric_options else False for x in cfg.TRAIN.METRICS]
+        ), f"'TRAIN.METRICS' options are {seg_metric_options} in {cfg.PROBLEM.TYPE} workflow"
 
         assert len(cfg.TEST.METRICS) == 0 or all(
-            [True if x.lower() in ["iou"] else False for x in cfg.TEST.METRICS]
-        ), f"'TEST.METRICS' needs to be 'iou' in {cfg.PROBLEM.TYPE} workflow"
+            [True if x.lower() in seg_metric_options else False for x in cfg.TEST.METRICS]
+        ), f"'TEST.METRICS' options are {seg_metric_options} in {cfg.PROBLEM.TYPE} workflow"
+
+        if (
+            cfg.PROBLEM.TYPE == "INSTANCE_SEG"
+            and "E_offset" in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS
+            and any(x.lower() != "iou" for x in list(cfg.TRAIN.METRICS) + list(cfg.TEST.METRICS))
+        ):
+            print(
+                "WARNING: with 'E_offset' channel (EmbedSeg) only the IoU is measured, so the other metrics set in "
+                "'TRAIN.METRICS'/'TEST.METRICS' will be ignored"
+            )
 
     elif cfg.PROBLEM.TYPE in [
         "SUPER_RESOLUTION",
@@ -1347,93 +1400,152 @@ def check_configuration(cfg, jobname, check_data_paths=True):
         if "top-5-accuracy" in [x.lower() for x in cfg.TRAIN.METRICS] and cfg.DATA.N_CLASSES < 5:
             raise ValueError("'top-5-accuracy' can only be used when DATA.N_CLASSES >= 5")
 
-    loss = ""
+    # 'loss'/'weights' below are LOSS.TYPE/LOSS.WEIGHTS resolved to per-workflow defaults,
+    # uppercased. Old-style combo strings are upgraded to list form earlier, in
+    # '_convert_old_loss_type_to_list'.
+    _continuous_image_names = {
+        "MAE", "MSE", "PCC", "SSIM", "CHARBONNIER", "VGG", "LPIPS", "LAPLACIAN", "FFT", "RFFT", "SWT",
+    }
+    loss: List[str] = []
+    weights: List[float] = []
     if cfg.PROBLEM.TYPE == "SEMANTIC_SEG":
-        loss = "CE" if cfg.LOSS.TYPE == "" else cfg.LOSS.TYPE
-        assert loss in [
-            "CE",
-            "DICE",
-            "W_CE_DICE",
-        ], "LOSS.TYPE not in ['CE', 'DICE', 'W_CE_DICE']"
+        loss = [str(n).upper() for n in cfg.LOSS.TYPE] or ["CE"]
+        weights = list(cfg.LOSS.WEIGHTS) or [1.0] * len(loss)
+        assert len(loss) == len(weights), (
+            f"'LOSS.TYPE' and 'LOSS.WEIGHTS' must have the same length, got {len(loss)} vs {len(weights)}"
+        )
+        assert (set(loss) - {"CLDICE"} in ({"CE"}, {"DICE"}, {"CE", "DICE"})) and len(set(loss)) == len(loss), (
+            "LOSS.TYPE for SEMANTIC_SEG must be ['CE'], ['DICE'], or ['DICE', 'CE'] together, optionally plus "
+            f"'CLDICE', got {loss}"
+        )
 
         if cfg.DATA.N_CLASSES > 2:
-            if loss not in ["CE", 'W_CE_DICE']:
-                raise ValueError("'DATA.N_CLASSES' are only used in ['CE', 'W_CE_DICE'] losses and not with {}".format(loss))
+            if "CE" not in loss:
+                raise ValueError(
+                    "'DATA.N_CLASSES' > 2 requires 'CE' to be one of LOSS.TYPE's entries, not {}".format(loss)
+                )
 
             if cfg.LOSS.CLASS_WEIGHTS != [] and len(cfg.LOSS.CLASS_WEIGHTS) != cfg.DATA.N_CLASSES:
                 raise ValueError("'LOSS.CLASS_WEIGHTS' must be a list of length equal to the number of classes")
     elif cfg.PROBLEM.TYPE == "DETECTION":
-        loss = "CE"
+        loss, weights = ["CE"], [1.0]
         if cfg.DATA.N_CLASSES > 2:
             if cfg.LOSS.CLASS_WEIGHTS != [] and len(cfg.LOSS.CLASS_WEIGHTS) != cfg.DATA.N_CLASSES:
                 raise ValueError("'LOSS.CLASS_WEIGHTS' must be a list of length equal to the number of classes")
 
-    elif cfg.PROBLEM.TYPE == "IMAGE_TO_IMAGE" and cfg.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ENABLE:
-        loss = "MEMBRANE_REPAIR_AFFINITY" if cfg.LOSS.TYPE == "" else cfg.LOSS.TYPE
-        assert loss == "MEMBRANE_REPAIR_AFFINITY", (
-            "LOSS.TYPE must be 'MEMBRANE_REPAIR_AFFINITY' when "
-            "PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ENABLE is True"
+    elif cfg.PROBLEM.TYPE == "INSTANCE_SEG" and cfg.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ENABLE:
+        # Empty LOSS.TYPE: INSTANCE_SEG per-channel losses (DATA_CHANNELS_LOSSES)
+        loss = [str(n).upper() for n in cfg.LOSS.TYPE]
+        weights = list(cfg.LOSS.WEIGHTS)
+        assert len(loss) == len(weights), (
+            f"'LOSS.TYPE' and 'LOSS.WEIGHTS' must have the same length, got {len(loss)} vs {len(weights)}"
         )
-        assert len(cfg.LOSS.WEIGHTS) == 4, (
-            "'LOSS.WEIGHTS' needs to be a list of four floats ([w_bce, w_malis, w_cldice, "
-            "w_svox]) when LOSS.TYPE is 'MEMBRANE_REPAIR_AFFINITY'"
+        _inst = cfg.PROBLEM.INSTANCE_SEG
+        _mr_targets = [ch for ch in _inst.DATA_CHANNELS if ch != "I"]
+        _mr_weights = list(_inst.DATA_CHANNEL_WEIGHTS)
+        _ndim = 3 if cfg.PROBLEM.NDIM == "3D" else 2
+        _skoots = is_skoots_channel_set(_inst.DATA_CHANNELS, _ndim)
+        assert _inst.TYPE == "regular" and not cfg.TEST.BY_CHUNKS.ENABLE, (
+            "PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR needs PROBLEM.INSTANCE_SEG.TYPE 'regular' and TEST.BY_CHUNKS.ENABLE False"
         )
-        assert any(w > 0 for w in cfg.LOSS.WEIGHTS), (
-            "'LOSS.WEIGHTS' must have at least one positive entry when LOSS.TYPE is "
-            "'MEMBRANE_REPAIR_AFFINITY'"
+        assert (_inst.INSTANCE_CREATION_PROCESS == "skoots") == _skoots, (
+            "PROBLEM.INSTANCE_SEG.INSTANCE_CREATION_PROCESS must be 'skoots' if and only if DATA_CHANNELS is the SKOOTS "
+            f"set 'F', 'P', 'H', 'V'{', Z' if _ndim == 3 else ''}, got {_inst.INSTANCE_CREATION_PROCESS} with {_mr_targets}"
         )
-        assert cfg.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.POSTPROCESS.METHOD in ["watershed", "agglomeration"], (
-            "PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.POSTPROCESS.METHOD must be 'watershed' or "
-            "'agglomeration'"
-        )
-
-        # Carry the raw instance labels as an 'I' channel whenever a geometry-derived target (e.g. 'A',
-        # the affinities) must be recomputed from the augmented labels instead of warped -- same mechanism
-        # and same reasoning as INSTANCE_SEG's own 'I' auto-add above.
-        mr_channels = list(cfg.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.DATA_CHANNELS)
-        _mr_extra_opts = cfg.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.DATA_CHANNELS_EXTRA_OPTS[0]
-        if any(instance_channel_needs_regen(ch, _mr_extra_opts) for ch in mr_channels) and "I" not in mr_channels:
-            mr_channels.append("I")
-            opts.extend(["PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.DATA_CHANNELS", mr_channels])
+        if loss == ["SKOOTS"]:
+            assert _skoots or sorted(_mr_targets) in (["F", "P"], ["C", "F", "P"]), (
+                "LOSS.TYPE ['SKOOTS'] needs PROBLEM.INSTANCE_SEG.DATA_CHANNELS to be the SKOOTS set or 'F', 'P'(, 'C'), "
+                f"got {_mr_targets}"
+            )
+            _mr_opts = dict(_inst.DATA_CHANNELS_EXTRA_OPTS[0])
+            assert _mr_opts.get("P", {}).get("type") == "skeleton", (
+                "PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS['P'] must have 'type': 'skeleton' with LOSS.TYPE ['SKOOTS']"
+            )
+            if _skoots:
+                _hvz_w = [_mr_weights[_mr_targets.index(ch)] for ch in _mr_targets if ch in ("Z", "V", "H")]
+                assert all(w == _hvz_w[0] for w in _hvz_w), (
+                    "'PROBLEM.INSTANCE_SEG.DATA_CHANNEL_WEIGHTS' must be the same for 'H', 'V' and 'Z'"
+                )
+                _hvz = [_mr_opts[ch] for ch in ("Z", "V", "H") if ch in _mr_opts]
+                assert (
+                    _hvz
+                    and all(o == _hvz[0] for o in _hvz)
+                    and _hvz[0].get("type") == "skeleton"
+                    and [k for k in _hvz[0] if k not in ["type", "scale"]] == []
+                ), (
+                    "PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS for 'H'/'V'/'Z' must have 'type': 'skeleton' (other "
+                    "allowed key: 'scale'; one entry is enough) with the SKOOTS DATA_CHANNELS"
+                )
+                if "scale" in _hvz[0]:
+                    _scale = list(_hvz[0]["scale"])
+                    assert len(_scale) == _ndim and all(float(v) > 0 for v in _scale), (
+                        f"PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS 'H'/'V'/'Z' 'scale' must be {_ndim} positive values"
+                    )
+            _sk = cfg.LOSS.SKOOTS
+            assert len(_sk.INITIAL_SIGMA) == 3 and all(float(v) > 0 for v in _sk.INITIAL_SIGMA), (
+                "LOSS.SKOOTS.INITIAL_SIGMA must be 3 positive values (z, y, x)"
+            )
+            assert all(len(d) == 2 and float(d[0]) > 0 and 0 <= float(d[1]) <= 1 for d in _sk.SIGMA_DECAY), (
+                "LOSS.SKOOTS.SIGMA_DECAY must be a list of [multiplier > 0, fraction in [0, 1]] pairs"
+            )
+            for _key in ("FOREGROUND_TVERSKY", "SKELETON_TVERSKY", "EMBED_TVERSKY", "CONTOUR_TVERSKY"):
+                _val = list(getattr(_sk, _key))
+                assert len(_val) == 2 and all(float(v) >= 0 for v in _val), (
+                    f"LOSS.SKOOTS.{_key} must be (alpha, beta), both >= 0"
+                )
+            assert len(_sk.START_FRACTIONS) == 3 and all(0 <= float(f) <= 1 for f in _sk.START_FRACTIONS), (
+                "LOSS.SKOOTS.START_FRACTIONS must be 3 values in [0, 1] ('F', 'P' and 'H'/'V'/'Z' terms)"
+            )
+            _mrsk = _inst.MEMBRANE_REPAIR.SKOOTS
+            assert 0 <= _mrsk.FG_TH <= 1 and 0 <= _mrsk.SKELETON_TH <= 1, (
+                "PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SKOOTS.FG_TH/SKELETON_TH must be in [0, 1]"
+            )
+            assert _mrsk.N_STEPS >= 1, "PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SKOOTS.N_STEPS must be >= 1"
+        elif loss:
+            assert _mr_targets == ["A"] and set(loss) <= {"BCE", "MALIS", "CLDICE", "SVOX"}, (
+                "With PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR, LOSS.TYPE must be empty (per-channel losses), ['SKOOTS'], or "
+                f"only 'BCE'/'MALIS'/'CLDICE'/'SVOX' with DATA_CHANNELS ['A'], got {loss} with {_mr_targets}"
+            )
+            assert any(w > 0 for w in weights), "'LOSS.WEIGHTS' must have at least one positive entry"
+        else:
+            assert not _skoots, "The SKOOTS DATA_CHANNELS need LOSS.TYPE ['SKOOTS']"
     elif cfg.PROBLEM.TYPE in [
         "SUPER_RESOLUTION",
         "SELF_SUPERVISED",
     ]:
-        loss = "MAE" if cfg.LOSS.TYPE == "" else cfg.LOSS.TYPE
-        assert loss in [
-            "MAE",
-            "MSE",
-            "SSIM",
-            "W_MAE_SSIM",
-            "W_MSE_SSIM",
-        ], "LOSS.TYPE not in ['MAE', 'MSE', 'SSIM', 'W_MAE_SSIM', 'W_MSE_SSIM']"
-        if loss in ["W_MAE_SSIM", "W_MSE_SSIM"]:
-            assert (
-                len(cfg.LOSS.WEIGHTS) == 2
-            ), "'LOSS.WEIGHTS' needs to be a list of two floats when using LOSS.TYPE is in ['W_MAE_SSIM', 'W_MSE_SSIM']"
-            assert sum(cfg.LOSS.WEIGHTS) == 1, "'LOSS.WEIGHTS' values need to sum 1"
+        loss = [str(n).upper() for n in cfg.LOSS.TYPE] or ["MAE"]
+        weights = list(cfg.LOSS.WEIGHTS) or [1.0] * len(loss)
+        assert len(loss) == len(weights), (
+            f"'LOSS.TYPE' and 'LOSS.WEIGHTS' must have the same length, got {len(loss)} vs {len(weights)}"
+        )
+        assert set(loss) <= _continuous_image_names, (
+            f"LOSS.TYPE for {cfg.PROBLEM.TYPE} must only contain {sorted(_continuous_image_names)}, got {loss}"
+        )
     elif cfg.PROBLEM.TYPE == "IMAGE_TO_IMAGE":
-        loss = "MAE" if cfg.LOSS.TYPE == "" else cfg.LOSS.TYPE
-        assert loss in [
-            "MAE",
-            "MSE",
-            "SSIM",
-            "W_MAE_SSIM",
-            "W_MSE_SSIM",
-            "CYCLEGAN",
-        ], "LOSS.TYPE not in ['MAE', 'MSE', 'SSIM', 'W_MAE_SSIM', 'W_MSE_SSIM', 'CYCLEGAN']"
-        if loss in ["W_MAE_SSIM", "W_MSE_SSIM"]:
-            assert (
-                len(cfg.LOSS.WEIGHTS) == 2
-            ), "'LOSS.WEIGHTS' needs to be a list of two floats when using LOSS.TYPE is in ['W_MAE_SSIM', 'W_MSE_SSIM']"
-            assert sum(cfg.LOSS.WEIGHTS) == 1, "'LOSS.WEIGHTS' values need to sum 1"
+        loss = [str(n).upper() for n in cfg.LOSS.TYPE] or ["MAE"]
+        weights = list(cfg.LOSS.WEIGHTS) or [1.0] * len(loss)
+        assert len(loss) == len(weights), (
+            f"'LOSS.TYPE' and 'LOSS.WEIGHTS' must have the same length, got {len(loss)} vs {len(weights)}"
+        )
+        assert set(loss) <= (_continuous_image_names | {"BCE", "HINGE"}), (
+            f"LOSS.TYPE for IMAGE_TO_IMAGE must only contain {sorted(_continuous_image_names | {'BCE', 'HINGE'})}, "
+            f"got {loss}"
+        )
     elif cfg.PROBLEM.TYPE == "DENOISING":
-        loss = "MSE" if cfg.LOSS.TYPE == "" else cfg.LOSS.TYPE
-        assert loss in ["MSE", "CYCLEGAN"], "LOSS.TYPE must be in ['MSE', 'CYCLEGAN'] for DENOISING"
+        loss = [str(n).upper() for n in cfg.LOSS.TYPE] or ["MSE"]
+        weights = list(cfg.LOSS.WEIGHTS) or [1.0] * len(loss)
+        assert len(loss) == len(weights), (
+            f"'LOSS.TYPE' and 'LOSS.WEIGHTS' must have the same length, got {len(loss)} vs {len(weights)}"
+        )
+        assert loss == ["MSE"] or "BCE" in loss or "HINGE" in loss, (
+            f"LOSS.TYPE for DENOISING must be ['MSE'] or include 'BCE'/'HINGE', got {loss}"
+        )
     elif cfg.PROBLEM.TYPE == "CLASSIFICATION":
-        loss = "CE" if cfg.LOSS.TYPE == "" else cfg.LOSS.TYPE
-        assert loss == "CE", "LOSS.TYPE must be 'CE'"
+        loss = [str(n).upper() for n in cfg.LOSS.TYPE] or ["CE"]
+        weights = list(cfg.LOSS.WEIGHTS) or [1.0] * len(loss)
+        assert loss == ["CE"], "LOSS.TYPE must be ['CE'] for CLASSIFICATION"
     opts.extend(["LOSS.TYPE", loss])
+    opts.extend(["LOSS.WEIGHTS", weights])
 
     if cfg.LOSS.IGNORE_INDEX != -1 and not check_value(cfg.LOSS.IGNORE_INDEX, (0, 255)):
         raise ValueError("If 'LOSS.IGNORE_INDEX' is set it needs to be a value in [0,255] range")
@@ -1446,8 +1558,44 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             raise ValueError("'LOSS.CLASS_WEIGHTS' needs to be configured when 'LOSS.CLASS_REBALANCE' is 'manual'")
         if len(cfg.LOSS.CLASS_WEIGHTS) != cfg.DATA.N_CLASSES:
             raise ValueError("'LOSS.CLASS_WEIGHTS' must be a list of length equal to the number of classes")
-    if cfg.LOSS.IGNORE_INDEX != -1 and cfg.LOSS.TYPE != "CE" and cfg.PROBLEM.TYPE != "INSTANCE_SEG":
-        warnings.warn("'LOSS.IGNORE_INDEX' will not have effect, as it is only working when LOSS.TYPE is 'CE'")
+    membrane_repair = cfg.PROBLEM.TYPE == "INSTANCE_SEG" and cfg.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ENABLE
+    if cfg.LOSS.IGNORE_INDEX != -1 and loss != ["CE"] and cfg.PROBLEM.TYPE != "INSTANCE_SEG":
+        warnings.warn("'LOSS.IGNORE_INDEX' will not have effect, as it is only working when LOSS.TYPE is ['CE']")
+    if cfg.LOSS.IGNORE_INDEX != -1 and membrane_repair:
+        if "membrane" not in cfg.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SOURCE_CHANNELS:
+            raise ValueError("'LOSS.IGNORE_INDEX' in membrane repair requires 'membrane' in SOURCE_CHANNELS")
+        if "A" not in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
+            raise ValueError("'LOSS.IGNORE_INDEX' in membrane repair requires 'A' in DATA_CHANNELS")
+    if membrane_repair:
+        _mr = cfg.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR
+        _src, _der = list(_mr.SOURCE_CHANNELS), list(_mr.DERIVED_CHANNELS)
+        assert _der, "PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.DERIVED_CHANNELS can not be empty"
+        assert cfg.DATA.PATCH_SIZE[-1] == len(_src), (
+            f"DATA.PATCH_SIZE's channel count ({cfg.DATA.PATCH_SIZE[-1]}) must be "
+            f"len(PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.SOURCE_CHANNELS) = {len(_src)}"
+        )
+        assert "meijering" not in _der or "raw" in _src, (
+            "PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.DERIVED_CHANNELS 'meijering' needs 'raw' in SOURCE_CHANNELS"
+        )
+        assert not any(ch in _der for ch in ("skeleton_dt", "hessian_blob")) or "membrane" in _src, (
+            "PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.DERIVED_CHANNELS 'skeleton_dt'/'hessian_blob' need 'membrane' in "
+            "SOURCE_CHANNELS"
+        )
+        assert "class_union" not in _der or any(ch not in ("membrane", "raw") for ch in _src), (
+            "PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.DERIVED_CHANNELS 'class_union' needs a SOURCE_CHANNELS entry other "
+            "than 'membrane'/'raw'"
+        )
+        if _mr.CLASS_SET_CHANNELS:
+            assert all(ch in _der for ch in _mr.CLASS_SET_CHANNELS), (
+                "PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.CLASS_SET_CHANNELS must all be in DERIVED_CHANNELS"
+            )
+            assert _mr.CLASS_SET_ENCODER.OUT_CHANNELS > 0, (
+                "PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.CLASS_SET_ENCODER.OUT_CHANNELS must be > 0"
+            )
+            assert cfg.MODEL.ARCHITECTURE.lower() == "stunet" and str(cfg.MODEL.STUNET.VARIANT).lower() == "custom", (
+                "PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.CLASS_SET_CHANNELS requires MODEL.ARCHITECTURE 'stunet' and "
+                "MODEL.STUNET.VARIANT 'custom'"
+            )
 
     model_arch = cfg.MODEL.ARCHITECTURE.lower()
     
@@ -1511,10 +1659,40 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             "'INSTANCE_SEG', 'DETECTION', 'CLASSIFICATION' and 'IMAGE_TO_IMAGE'"
         )
 
-    if cfg.DATA.TRAIN.EXTRACT_RANDOM_PATCH and cfg.DATA.TRAIN.PROBABILITY_MAP and cfg.PROBLEM.TYPE not in ["SEMANTIC_SEG", "INSTANCE_SEG", "DETECTION"]:
+    balance = cfg.PROBLEM.IMAGE_TO_IMAGE.BALANCE_GROUPS
+    if balance.ENABLE:
+        if cfg.PROBLEM.TYPE != "IMAGE_TO_IMAGE":
+            raise ValueError("'PROBLEM.IMAGE_TO_IMAGE.BALANCE_GROUPS' can only be used when 'PROBLEM.TYPE' is 'IMAGE_TO_IMAGE'")
+        if not 0 <= balance.ALPHA <= 1:
+            raise ValueError("'PROBLEM.IMAGE_TO_IMAGE.BALANCE_GROUPS.ALPHA' must be in [0, 1]")
+        if re.compile(balance.REGEX).groups < 1:
+            raise ValueError("'PROBLEM.IMAGE_TO_IMAGE.BALANCE_GROUPS.REGEX' needs a capture group with the group id")
+
+    sampling = cfg.DATA.TRAIN.PATCH_SAMPLING
+    if sampling not in ["tiles", "random", "foreground_oversampling"]:
         raise ValueError(
-            "'DATA.TRAIN.PROBABILITY_MAP' can only be set when 'PROBLEM.TYPE' is in ['SEMANTIC_SEG', 'INSTANCE_SEG', 'DETECTION']"
+            "'DATA.TRAIN.PATCH_SAMPLING' must be one of ['tiles', 'random', 'foreground_oversampling'], got '{}'".format(sampling)
         )
+    if cfg.DATA.TRAIN.PROBABILITY_MAP:
+        if sampling != "random":
+            raise ValueError("'DATA.TRAIN.PROBABILITY_MAP' can only be used with DATA.TRAIN.PATCH_SAMPLING = 'random'")
+        if cfg.PROBLEM.TYPE not in ["SEMANTIC_SEG", "INSTANCE_SEG", "DETECTION"]:
+            raise ValueError(
+                "'DATA.TRAIN.PROBABILITY_MAP' can only be set when 'PROBLEM.TYPE' is in ['SEMANTIC_SEG', 'INSTANCE_SEG', 'DETECTION']"
+            )
+    if sampling == "foreground_oversampling":
+        if cfg.PROBLEM.TYPE not in ["SEMANTIC_SEG", "INSTANCE_SEG", "DETECTION"]:
+            raise ValueError(
+                "DATA.TRAIN.PATCH_SAMPLING = 'foreground_oversampling' can only be used when 'PROBLEM.TYPE' is in "
+                "['SEMANTIC_SEG', 'INSTANCE_SEG', 'DETECTION']"
+            )
+        fo = cfg.DATA.TRAIN.FOREGROUND_OVERSAMPLING
+        if not (0 <= fo.PERCENT <= 1):
+            raise ValueError("'DATA.TRAIN.FOREGROUND_OVERSAMPLING.PERCENT' must be in [0, 1]")
+        if fo.MAX_LOCATIONS_PER_CLASS < 1:
+            raise ValueError("'DATA.TRAIN.FOREGROUND_OVERSAMPLING.MAX_LOCATIONS_PER_CLASS' must be at least 1")
+        if not (0 <= fo.CENTER_JITTER <= 0.5):
+            raise ValueError("'DATA.TRAIN.FOREGROUND_OVERSAMPLING.CENTER_JITTER' must be in [0, 0.5]")
 
     for item in cfg.MODEL.ITEMS_TO_LOAD_FROM_CHECKPOINT:
         if item not in ["weights", "norm", "model_arch", "optimizer", "epoch"]:
@@ -1562,7 +1740,7 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                     "'deeplabv3_mobilenet_v3_large' model expects 3 channel data (RGB). "
                     f"'DATA.PATCH_SIZE' set is {cfg.DATA.PATCH_SIZE}"
                 )
-    #### Instance refinement (used by INSTANCE_SEG and IMAGE_TO_IMAGE.MEMBRANE_REPAIR) ####
+    #### Instance refinement (INSTANCE_SEG) ####
     if cfg.TEST.POST_PROCESSING.INSTANCE_REFINEMENT.ENABLE:
         if len(cfg.TEST.POST_PROCESSING.INSTANCE_REFINEMENT.OPERATIONS) != len(
             cfg.TEST.POST_PROCESSING.INSTANCE_REFINEMENT.VALUES
@@ -1600,7 +1778,7 @@ def check_configuration(cfg, jobname, check_data_paths=True):
     #### Instance segmentation ####
     if cfg.PROBLEM.TYPE == "INSTANCE_SEG":
         if cfg.PROBLEM.INSTANCE_SEG.TYPE == "regular":
-            assert cfg.PROBLEM.INSTANCE_SEG.INSTANCE_CREATION_PROCESS in ["watershed", "agglomeration", "stardist", "embeddings", "gradient-flow"], "'PROBLEM.INSTANCE_SEG.INSTANCE_CREATION_PROCESS' not in ['watershed', 'agglomeration', 'stardist', 'embeddings', 'gradient-flow']"
+            assert cfg.PROBLEM.INSTANCE_SEG.INSTANCE_CREATION_PROCESS in ["watershed", "agglomeration", "stardist", "embeddings", "gradient-flow"] + ["skoots"] * cfg.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ENABLE, "'PROBLEM.INSTANCE_SEG.INSTANCE_CREATION_PROCESS' not in ['watershed', 'agglomeration', 'stardist', 'embeddings', 'gradient-flow'] ('skoots' only with PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR)"
             for x in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
                 assert x in [
                     "F",
@@ -1697,6 +1875,8 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                             val = float(x)
                         except:
                             raise ValueError("'PROBLEM.INSTANCE_SEG.WATERSHED.GROWTH_MASK_CHANNELS_THRESH' values can only be 'auto' or a float")
+            elif cfg.PROBLEM.INSTANCE_SEG.INSTANCE_CREATION_PROCESS == "skoots":
+                pass  # checked with the membrane repair loss
             else: # agglomeration
                 _agg_chs = set(instance_channels) - {"I"}
                 assert _agg_chs == {"A"}, (
@@ -1755,6 +1935,8 @@ def check_configuration(cfg, jobname, check_data_paths=True):
 
                 elif key == "C":  # contours
                     _assert_str_in(val, "mode", {"thick", "inner", "outer", "subpixel", "dense"}, ctx)
+                elif key in ("Z", "V", "H") and val.get("type") == "skeleton":
+                    pass  # SKOOTS offsets, checked with the membrane repair loss
                 elif key in ("Z", "V", "H"):  # distance channels group
                     _assert_bool(val, "norm", ctx)
                     assert isinstance(val["norm"], bool)
@@ -1804,6 +1986,7 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                         Ly, Lx = len(val["y_affinities"]), len(val["x_affinities"])
                         assert Ly == Lx, f"'{ctx}' affinity lists must have the same length (got {Ly}, {Lx})"
                     _assert_int(val, "widen_borders", ctx, min_val=0)
+                    _assert_optional_str_in(val, "units", {"voxel", "physical_nm"}, ctx)
 
                 elif key == "E_offset":
                     _assert_str_in(val, "center_mode", {"medoid", "centroid"}, ctx)
@@ -2030,7 +2213,8 @@ def check_configuration(cfg, jobname, check_data_paths=True):
 
     #### Denoising ####
     elif cfg.PROBLEM.TYPE == "DENOISING":
-        if cfg.PROBLEM.DENOISING.LOAD_GT_DATA or cfg.LOSS.TYPE == "CYCLEGAN":
+        loss_type_upper = [str(n).upper() for n in cfg.LOSS.TYPE]
+        if cfg.PROBLEM.DENOISING.LOAD_GT_DATA or "BCE" in loss_type_upper or "HINGE" in loss_type_upper:
             if not cfg.DATA.TRAIN.GT_PATH and not cfg.DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA:
                 raise ValueError(
                     "Supervised denoising (e.g., with CYCLEGAN or LOAD_GT_DATA=True) "
@@ -2169,6 +2353,11 @@ def check_configuration(cfg, jobname, check_data_paths=True):
         if cfg.MODEL.SOURCE == "torchvision":
             raise ValueError("'MODEL.SOURCE' as 'torchvision' is not available in image to image workflow")
         if cfg.PROBLEM.IMAGE_TO_IMAGE.MULTIPLE_RAW_ONE_TARGET_LOADER:
+            if cfg.TRAIN.ENABLE and cfg.DATA.VAL.FROM_TRAIN:
+                raise ValueError(
+                    "'DATA.VAL.FROM_TRAIN' can not be enabled when 'PROBLEM.IMAGE_TO_IMAGE.MULTIPLE_RAW_ONE_TARGET_LOADER' "
+                    "is enabled: set it to False and give the validation data in 'DATA.VAL.PATH' and 'DATA.VAL.GT_PATH'"
+                )
             if cfg.TRAIN.ENABLE and cfg.DATA.TRAIN.FILTER_SAMPLES.ENABLE:
                 raise ValueError(
                     "'DATA.TRAIN.FILTER_SAMPLES.ENABLE' can not be enabled when 'PROBLEM.IMAGE_TO_IMAGE.MULTIPLE_RAW_ONE_TARGET_LOADER' is enabled too"
@@ -2241,6 +2430,10 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             )
 
     #### Data ####
+    if cfg.DATA.OME_ZARR.VERSION not in (0.4, 0.5):
+        raise ValueError("'DATA.OME_ZARR.VERSION' must be 0.4 or 0.5")
+    if not isinstance(cfg.DATA.OME_ZARR.PYRAMID_LEVELS, int) or cfg.DATA.OME_ZARR.PYRAMID_LEVELS < 1:
+        raise ValueError("'DATA.OME_ZARR.PYRAMID_LEVELS' must be an integer greater than 0")
     if cfg.TRAIN.ENABLE:
         if check_data_paths:
             if not os.path.exists(cfg.DATA.TRAIN.PATH):
@@ -2263,7 +2456,8 @@ def check_configuration(cfg, jobname, check_data_paths=True):
         if cfg.DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA:
             if cfg.PROBLEM.NDIM != "3D":
                 raise ValueError("'DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA' to True is only implemented in 3D workflows")
-            if cfg.DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH == "":
+            # Empty raw path: the image itself (e.g. an OME-Zarr image with its labels), except for synapses
+            if cfg.DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH == "" and cfg.PROBLEM.INSTANCE_SEG.TYPE == "synapses":
                 raise ValueError(
                     "'DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH' needs to be set when 'DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA' is used."
                 )
@@ -2302,7 +2496,7 @@ def check_configuration(cfg, jobname, check_data_paths=True):
         if cfg.DATA.VAL.INPUT_ZARR_MULTIPLE_DATA:
             if cfg.PROBLEM.NDIM != "3D":
                 raise ValueError("'DATA.VAL.INPUT_ZARR_MULTIPLE_DATA' to True is only implemented in 3D workflows")
-            if cfg.DATA.VAL.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH == "":
+            if cfg.DATA.VAL.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH == "" and cfg.PROBLEM.INSTANCE_SEG.TYPE == "synapses":
                 raise ValueError(
                     "'DATA.VAL.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH'needs to be set when 'DATA.VAL.INPUT_ZARR_MULTIPLE_DATA' is used."
                 )
@@ -2437,7 +2631,7 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             if len(cfg.DATA.TEST.INPUT_IMG_AXES_ORDER) < 3:
                 raise ValueError("'DATA.TEST.INPUT_IMG_AXES_ORDER' needs to be at least of length 3, e.g., 'ZYX'")
             if cfg.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA:
-                if cfg.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH == "":
+                if cfg.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH == "" and cfg.PROBLEM.INSTANCE_SEG.TYPE == "synapses":
                     raise ValueError(
                         "'DATA.TEST.INPUT_ZARR_MULTIPLE_DATA_RAW_PATH' needs to be set when "
                         "'DATA.TEST.INPUT_ZARR_MULTIPLE_DATA' is used."
@@ -2503,8 +2697,8 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             raise ValueError("'DATA.VAL.CROSS_VAL' can only be used when 'DATA.VAL.FROM_TRAIN' is True")
         if cfg.DATA.VAL.CROSS_VAL_NFOLD < cfg.DATA.VAL.CROSS_VAL_FOLD:
             raise ValueError("'DATA.VAL.CROSS_VAL_NFOLD' can not be less than 'DATA.VAL.CROSS_VAL_FOLD'")
-    if cfg.DATA.TEST.USE_VAL_AS_TEST and not cfg.DATA.VAL.CROSS_VAL:
-        raise ValueError("'DATA.TEST.USE_VAL_AS_TEST' can only be used when 'DATA.VAL.CROSS_VAL' is selected")
+    if cfg.DATA.TEST.USE_VAL_AS_TEST and not cfg.DATA.VAL.FROM_TRAIN:
+        raise ValueError("'DATA.TEST.USE_VAL_AS_TEST' requires 'DATA.VAL.FROM_TRAIN'")
     if len(cfg.DATA.TRAIN.RESOLUTION) != 1 and len(cfg.DATA.TRAIN.RESOLUTION) != dim_count:
         raise ValueError(
             "When PROBLEM.NDIM == {} DATA.TRAIN.RESOLUTION tuple must be length {}, given {}.".format(
@@ -2604,32 +2798,40 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             raise ValueError("'DATA.NORMALIZATION.PERC_CLIP.LOWER_PERC' not in [0, 100] range")
         if not check_value(cfg.DATA.NORMALIZATION.PERC_CLIP.UPPER_PERC, value_range=(0, 100)):
             raise ValueError("'DATA.NORMALIZATION.PERC_CLIP.UPPER_PERC' not in [0, 100] range")
+    scale_range_perc = (cfg.DATA.NORMALIZATION.SCALE_RANGE.LOWER_PERC, cfg.DATA.NORMALIZATION.SCALE_RANGE.UPPER_PERC)
+    if scale_range_perc != (0, 100):
+        if cfg.DATA.NORMALIZATION.TYPE != "scale_range":
+            raise ValueError(
+                "'DATA.NORMALIZATION.SCALE_RANGE.LOWER_PERC'/'UPPER_PERC' need 'DATA.NORMALIZATION.TYPE' = 'scale_range'"
+            )
+        if not (0 <= scale_range_perc[0] < scale_range_perc[1] <= 100):
+            raise ValueError(
+                "'DATA.NORMALIZATION.SCALE_RANGE.LOWER_PERC'/'UPPER_PERC' must satisfy 0 <= lower < upper <= 100. "
+                f"Provided: {scale_range_perc}"
+            )
 
     if cfg.DATA.NORMALIZATION.TARGET.ENABLE:
-        target_type = (
-            cfg.DATA.NORMALIZATION.TARGET.TYPE if cfg.DATA.NORMALIZATION.TARGET.TYPE != "" else cfg.DATA.NORMALIZATION.TYPE
-        )
-        assert target_type == "zero_mean_unit_variance", (
-            "'DATA.NORMALIZATION.TARGET' only supports 'zero_mean_unit_variance' (via "
-            "'DATA.NORMALIZATION.TARGET.TYPE' or the inherited 'DATA.NORMALIZATION.TYPE'), got "
-            f"'{target_type}'"
-        )
-        if cfg.DATA.NORMALIZATION.TARGET.ZERO_MEAN_UNIT_VAR.MEAN_VAL[0] == -1 or cfg.DATA.NORMALIZATION.TARGET.ZERO_MEAN_UNIT_VAR.STD_VAL[0] == -1:
-            raise ValueError(
-                "'DATA.NORMALIZATION.TARGET.ZERO_MEAN_UNIT_VAR.MEAN_VAL'/'STD_VAL' must be set to fixed "
-                "values when 'DATA.NORMALIZATION.TARGET.ENABLE' is True. A per-image adaptive mean/std "
-                "computed from the ground truth cannot be recovered at test time without the ground truth "
-                "itself, which defeats the purpose of this section - compute fixed values once from the "
-                "training set's target images and set them here."
-            )
-        if cfg.DATA.NORMALIZATION.TARGET.PERC_CLIP.ENABLE:
-            if cfg.DATA.NORMALIZATION.TARGET.PERC_CLIP.LOWER_VALUE[0] == -1 or cfg.DATA.NORMALIZATION.TARGET.PERC_CLIP.UPPER_VALUE[0] == -1:
+        tnorm = cfg.DATA.NORMALIZATION.TARGET
+        target_type = tnorm.TYPE if tnorm.TYPE != "" else cfg.DATA.NORMALIZATION.TYPE
+        if target_type not in ("zero_mean_unit_variance", "scale_range", "div"):
+            raise ValueError(f"'DATA.NORMALIZATION.TARGET' doesn't support '{target_type}' normalization")
+        fixed_clip = tnorm.PERC_CLIP.LOWER_VALUE[0] != -1 or tnorm.PERC_CLIP.UPPER_VALUE[0] != -1
+        perc_clip = tnorm.PERC_CLIP.LOWER_PERC != -1 or tnorm.PERC_CLIP.UPPER_PERC != -1
+        if tnorm.PERC_CLIP.ENABLE:
+            if fixed_clip == perc_clip:
                 raise ValueError(
-                    "'DATA.NORMALIZATION.TARGET.PERC_CLIP.LOWER_VALUE'/'UPPER_VALUE' must be set to fixed "
-                    "values when 'DATA.NORMALIZATION.TARGET.PERC_CLIP.ENABLE' is True - only fixed clip "
-                    "values are supported here, as percentiles would need to be computed from the ground "
-                    "truth, which is not available at test time."
+                    "Set either 'DATA.NORMALIZATION.TARGET.PERC_CLIP.LOWER_PERC'/'UPPER_PERC' or 'LOWER_VALUE'/'UPPER_VALUE'"
                 )
+            if perc_clip:
+                for key in ["LOWER_PERC", "UPPER_PERC"]:
+                    if not check_value(tnorm.PERC_CLIP[key], value_range=(0, 100)):
+                        raise ValueError(f"'DATA.NORMALIZATION.TARGET.PERC_CLIP.{key}' not in [0, 100] range")
+        if target_type == "zero_mean_unit_variance":
+            fixed_stats = tnorm.ZERO_MEAN_UNIT_VAR.MEAN_VAL[0] != -1
+            if fixed_stats != (tnorm.ZERO_MEAN_UNIT_VAR.STD_VAL[0] != -1):
+                raise ValueError("Set both or none of 'DATA.NORMALIZATION.TARGET.ZERO_MEAN_UNIT_VAR.MEAN_VAL'/'STD_VAL'")
+            if fixed_stats and tnorm.PERC_CLIP.ENABLE and perc_clip:
+                raise ValueError("Fixed target mean/std need fixed 'DATA.NORMALIZATION.TARGET.PERC_CLIP' values")
 
     ### Model ###
     if not model_will_be_read and cfg.MODEL.SOURCE == "biapy":
@@ -2655,6 +2857,7 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             "rcan",
             "dfcan",
             "wdsr",
+            "wavelettention",
             "vit",
             "mae",
             "unext_v1",
@@ -2662,7 +2865,10 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             "hrnet",
             "stunet",
             "nafnet",
-        ], "MODEL.ARCHITECTURE not in ['unet', 'resunet', 'resunet++', 'attention_unet', 'multiresunet', 'seunet', 'simple_cnn', 'efficientnet_b[0-7]', 'unetr', 'edsr', 'rcan', 'dfcan', 'wdsr', 'vit', 'mae', 'unext_v1', 'unext_v2', 'hrnet', 'stunet']"
+            "rdbm",
+            'dpt',
+            'vit_readout',
+        ], "MODEL.ARCHITECTURE not in ['unet', 'resunet', 'resunet++', 'attention_unet', 'multiresunet', 'seunet', 'simple_cnn', 'efficientnet_b[0-7]', 'unetr', 'edsr', 'rcan', 'dfcan', 'wdsr', 'wavelettention', 'vit', 'mae', 'unext_v1', 'unext_v2', 'hrnet', 'stunet', 'nafnet', 'rdbm', 'dpt', 'vit_readout']"
         if (
             model_arch
             not in [
@@ -2682,6 +2888,8 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 "rcan",
                 "hrnet",
                 "stunet",
+                "nafnet",
+                "wavelettention",
             ]
             and cfg.PROBLEM.NDIM == "3D"
             and cfg.PROBLEM.TYPE != "CLASSIFICATION"
@@ -2705,6 +2913,8 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                         "rcan",
                         "hrnet",
                         "stunet",
+                        "nafnet",
+                        "wavelettention",
                     ]
                 )
             )
@@ -2725,10 +2935,12 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 "unext_v2",
                 "hrnet",
                 "stunet",
+                "dpt",
+                "vit_readout",
             ]
         ):
             raise ValueError(
-                "'DATA.N_CLASSES' > 2 can only be used with 'MODEL.ARCHITECTURE' in ['unet', 'resunet', 'resunet++', 'seunet', 'resunet_se', 'attention_unet', 'multiresunet', 'unetr', 'unext_v1', 'unext_v2', 'hrnet', 'stunet']"
+                "'DATA.N_CLASSES' > 2 can only be used with 'MODEL.ARCHITECTURE' in ['unet', 'resunet', 'resunet++', 'seunet', 'resunet_se', 'attention_unet', 'multiresunet', 'unetr', 'unext_v1', 'unext_v2', 'hrnet', 'stunet', 'dpt', 'vit_readout']"
             )
 
         # Conv block ordering (post- vs pre-activation)
@@ -2750,13 +2962,22 @@ def check_configuration(cfg, jobname, check_data_paths=True):
 
         assert len(cfg.MODEL.FEATURE_MAPS) > 2, "'MODEL.FEATURE_MAPS' needs to have at least 3 values"
 
+    if model_arch not in ["dpt", "vit_readout"]:
+        for var, val, default in [
+            ("MODEL.VIT_TOKEN_STRIDE", cfg.MODEL.VIT_TOKEN_STRIDE, -1),
+            ("MODEL.VIT_DROP_PATH_RATE", cfg.MODEL.VIT_DROP_PATH_RATE, 0.0),
+            ("MODEL.VIT_GRAD_CHECKPOINTING", cfg.MODEL.VIT_GRAD_CHECKPOINTING, False),
+        ]:
+            if val != default:
+                raise ValueError(f"'{var}' is only used by the 'dpt' and 'vit_readout' architectures")
+
     # Adjust dropout to feature maps
-    if model_arch in ["vit", "unetr", "mae"]:
+    if model_arch in ["vit", "unetr", "mae", "dpt", "vit_readout"]:
         if all(x == 0 for x in cfg.MODEL.DROPOUT_VALUES):
             opts.extend(["MODEL.DROPOUT_VALUES", (0.0,)])
         elif len(cfg.MODEL.DROPOUT_VALUES) != 1:
             raise ValueError(
-                "'MODEL.DROPOUT_VALUES' must be list of an unique number when 'MODEL.ARCHITECTURE' is one among ['vit', 'mae', 'unetr']"
+                "'MODEL.DROPOUT_VALUES' must be list of an unique number when 'MODEL.ARCHITECTURE' is one among ['vit', 'mae', 'unetr', 'dpt', 'vit_readout']"
             )
         elif not check_value(cfg.MODEL.DROPOUT_VALUES[0]):
             raise ValueError("'MODEL.DROPOUT_VALUES' not in [0, 1] range")
@@ -2769,14 +2990,25 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             else:
                 raise ValueError("'MODEL.FEATURE_MAPS' and 'MODEL.DROPOUT_VALUES' lengths must be equal")
 
-    # Adjust YX_DOWN 
+    # Adjust YX_DOWN. Each level's factor is one number for Y and X, or a (y, x) pair in the U-Nets that accept it
+    yx_pairs_allowed = model_arch in [
+        "unet", "resunet", "resunet++", "seunet", "resunet_se", "attention_unet", "unext_v1", "unext_v2"
+    ]
     if all(x == 0 for x in cfg.MODEL.YX_DOWN):
         if model_arch == "multiresunet":
             opts.extend(["MODEL.YX_DOWN", (2, 2, 2, 2)])
         else:
             opts.extend(["MODEL.YX_DOWN", (2,) * (len(cfg.MODEL.FEATURE_MAPS) - 1)])
-    elif any([False for x in cfg.MODEL.YX_DOWN if x != 1 and x != 2]):
-        raise ValueError("'MODEL.YX_DOWN' needs to be 1 or 2")
+    elif any(isinstance(x, (list, tuple)) for x in cfg.MODEL.YX_DOWN) and not yx_pairs_allowed:
+        raise ValueError(
+            "'MODEL.YX_DOWN' can only have (y, x) pairs with the 'unet', 'resunet', 'resunet++', 'seunet', "
+            "'resunet_se', 'attention_unet', 'unext_v1' and 'unext_v2' architectures"
+        )
+    elif any(
+        (len(x) != 2 or any(v not in (1, 2) for v in x)) if isinstance(x, (list, tuple)) else x not in (1, 2)
+        for x in cfg.MODEL.YX_DOWN
+    ):
+        raise ValueError("'MODEL.YX_DOWN' values need to be 1 or 2, or (y, x) pairs of them")
     else:
         if model_arch == "multiresunet" and len(cfg.MODEL.YX_DOWN) != 4:
             raise ValueError("'MODEL.YX_DOWN' length must be 4 when using 'multiresunet'")
@@ -2789,6 +3021,7 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             "attention_unet",
             "unext_v1",
             "unext_v2",
+            "nafnet",
         ]:
             if len(cfg.MODEL.FEATURE_MAPS) - 1 != len(cfg.MODEL.YX_DOWN):
                 raise ValueError("'MODEL.FEATURE_MAPS' length minus one and 'MODEL.YX_DOWN' length must be equal")
@@ -2841,6 +3074,7 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             "attention_unet",
             "unext_v1",
             "unext_v2",
+            "nafnet",
         ]:
             if len(cfg.MODEL.FEATURE_MAPS) - 1 != len(cfg.MODEL.Z_DOWN):
                 raise ValueError("'MODEL.FEATURE_MAPS' length minus one and 'MODEL.Z_DOWN' length must be equal")
@@ -3002,9 +3236,11 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 "unext_v2",
                 "hrnet",
                 "stunet",
+                "dpt",
+                "vit_readout",
             ]:
                 raise ValueError(
-                    "Architectures available for {} are: ['unet', 'resunet', 'resunet++', 'seunet', 'attention_unet', 'resunet_se', 'unetr', 'multiresunet', 'unext_v1', 'unext_v2', 'hrnet', 'stunet']".format(
+                    "Architectures available for {} are: ['unet', 'resunet', 'resunet++', 'seunet', 'attention_unet', 'resunet_se', 'unetr', 'multiresunet', 'unext_v1', 'unext_v2', 'hrnet', 'stunet', 'dpt', 'vit_readout']".format(
                         cfg.PROBLEM.TYPE
                     )
                 )
@@ -3026,9 +3262,11 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 "unext_v2",
                 "hrnet",
                 "stunet",
+                "dpt",
+                "vit_readout",
             ]:
                 raise ValueError(
-                    "Architectures available for {} are: ['unet', 'resunet', 'resunet++', 'seunet', 'attention_unet', 'resunet_se', 'unetr', 'multiresunet', 'unext_v1', 'unext_v2', 'hrnet', 'stunet']".format(
+                    "Architectures available for {} are: ['unet', 'resunet', 'resunet++', 'seunet', 'attention_unet', 'resunet_se', 'unetr', 'multiresunet', 'unext_v1', 'unext_v2', 'hrnet', 'stunet', 'dpt', 'vit_readout']".format(
                         cfg.PROBLEM.TYPE
                     )
                 )
@@ -3047,9 +3285,11 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 "hrnet",
                 "stunet",
                 "nafnet",
+                "dpt",
+                "vit_readout",
             ]:
                 raise ValueError(
-                    "Architectures available for {} are: ['unet', 'resunet', 'resunet++', 'seunet', 'attention_unet', 'resunet_se', 'unetr', 'multiresunet', 'unext_v1', 'unext_v2', 'hrnet', 'stunet']".format(
+                    "Architectures available for {} are: ['unet', 'resunet', 'resunet++', 'seunet', 'attention_unet', 'resunet_se', 'unetr', 'multiresunet', 'unext_v1', 'unext_v2', 'hrnet', 'stunet', 'dpt', 'vit_readout']".format(
                         cfg.PROBLEM.TYPE
                     )
                 )
@@ -3059,6 +3299,7 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 "rcan",
                 "dfcan",
                 "wdsr",
+                "wavelettention",
                 "unet",
                 "resunet",
                 "resunet++",
@@ -3070,7 +3311,7 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 "unext_v2",
             ]:
                 raise ValueError(
-                    "Architectures available for 'SUPER_RESOLUTION' are: ['edsr', 'rcan', 'dfcan', 'wdsr', 'unet', 'resunet', 'resunet++', 'seunet', 'resunet_se', 'attention_unet', 'multiresunet', 'unext_v1', 'unext_v2']"
+                    "Architectures available for 'SUPER_RESOLUTION' are: ['edsr', 'rcan', 'dfcan', 'wdsr', 'wavelettention', 'unet', 'resunet', 'resunet++', 'seunet', 'resunet_se', 'attention_unet', 'multiresunet', 'unext_v1', 'unext_v2']"
                 )
 
             # Not allowed archs
@@ -3099,9 +3340,12 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 "hrnet",
                 "stunet",
                 "nafnet",
+                "rdbm",
+                "dpt",
+                "vit_readout",
             ]:
                 raise ValueError(
-                    "Architectures available for 'IMAGE_TO_IMAGE' are: ['edsr', 'rcan', 'dfcan', 'wdsr', 'unet', 'resunet', 'resunet++', 'resunet_se', 'seunet', 'attention_unet', 'unetr', 'multiresunet', 'unext_v1', 'unext_v2', 'hrnet', 'stunet', 'nafnet']"
+                    "Architectures available for 'IMAGE_TO_IMAGE' are: ['edsr', 'rcan', 'dfcan', 'wdsr', 'unet', 'resunet', 'resunet++', 'resunet_se', 'seunet', 'attention_unet', 'unetr', 'multiresunet', 'unext_v1', 'unext_v2', 'hrnet', 'stunet', 'nafnet', 'rdbm', 'dpt', 'vit_readout']"
                 )
             # Not allowed archs
             if cfg.PROBLEM.NDIM == "3D" and model_arch == "wdsr":
@@ -3111,11 +3355,6 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                     "nafnet",
                     "stunet",
                 ], "MODEL.NAFNET.GENERATOR_BACKBONE not in ['nafnet', 'stunet']"
-                if cfg.PROBLEM.NDIM == "3D":
-                    raise ValueError(
-                        "'nafnet' architecture is not available for 3D 'IMAGE_TO_IMAGE' (its PatchGAN "
-                        "discriminator is 2D-only)"
-                    )
         elif cfg.PROBLEM.TYPE == "SELF_SUPERVISED":
             if model_arch not in [
                 "unet",
@@ -3152,25 +3391,39 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 )
             if cfg.PROBLEM.NDIM == "3D" and "efficientnet" in model_arch:
                 raise ValueError("EfficientNet architectures are only available for 2D images")
-        if model_arch in ["unetr", "vit", "mae"]:
+        if model_arch in ["unetr", "vit", "mae", "dpt", "vit_readout"]:
             if model_arch == "mae" and cfg.PROBLEM.TYPE != "SELF_SUPERVISED":
                 raise ValueError("'mae' model can only be used in 'SELF_SUPERVISED' workflow")
 
-            _vit_models = ["custom", "vit_base_patch16", "vit_large_patch16", "vit_huge_patch14", "sam3_vit"]
+            _vit_models = [
+                "custom",
+                "vit_base_patch16",
+                "vit_large_patch16",
+                "vit_huge_patch14",
+                "sam3_vit",
+                "celldino_vit",
+                "dinov3_vit",
+                "dinov3_vitb",
+                "cellpose_sam_vit",
+            ]
             if model_arch == "unetr":
                 vit_backbone, vit_backbone_var = cfg.MODEL.UNETR_VIT_MODEL, "MODEL.UNETR_VIT_MODEL"
-            elif model_arch == "vit":
+            elif model_arch in ["vit", "dpt", "vit_readout"]:
                 vit_backbone, vit_backbone_var = cfg.MODEL.VIT_MODEL, "MODEL.VIT_MODEL"
             else:  # 'mae' is always built with the 'MODEL.VIT_*' variables
                 vit_backbone, vit_backbone_var = "custom", "MODEL.VIT_MODEL"
             if vit_backbone not in _vit_models:
                 raise ValueError(f"'{vit_backbone_var}' needs to be in {_vit_models}. Provided: '{vit_backbone}'")
+            if vit_backbone == "cellpose_sam_vit" and model_arch != "vit_readout":
+                raise ValueError(f"'{vit_backbone_var}' = 'cellpose_sam_vit' is only supported by 'vit_readout'")
 
             # Only "custom" builds the ViT out of the 'MODEL.VIT_*' variables. The rest of the models are
             # built with the values they were designed with, 'MODEL.VIT_TOKEN_SIZE' included.
             custom_vit = vit_backbone == "custom"
             if custom_vit:
                 token_size = cfg.MODEL.VIT_TOKEN_SIZE
+            elif vit_backbone == "cellpose_sam_vit":
+                token_size = 8
             elif vit_backbone == "sam3_vit":
                 # SAM 3 uses 14x14 tokens, but UNETR's decoder needs a power of two, so the closest one is
                 # used there and its patch embedding is resized to it when loading the pretrained weights
@@ -3192,6 +3445,60 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                     )
             if custom_vit and cfg.MODEL.VIT_EMBED_DIM % cfg.MODEL.VIT_NUM_HEADS != 0:
                 raise ValueError("'MODEL.VIT_EMBED_DIM' should be divisible by 'MODEL.VIT_NUM_HEADS'")
+
+            if model_arch in ["dpt", "vit_readout"]:
+                if vit_backbone == "sam3_vit":
+                    raise ValueError(
+                        f"'{model_arch}' does not support 'sam3_vit' as 'MODEL.VIT_MODEL', as SAM 3's encoder uses its "
+                        "own blocks (windowed attention and rotary position embeddings). Use it with 'unetr' or 'vit'."
+                    )
+                if cfg.PROBLEM.NDIM == "3D":
+                    raise ValueError(f"'{model_arch}' is only available for 2D data")
+                if cfg.DATA.PATCH_SIZE[0] != cfg.DATA.PATCH_SIZE[1]:
+                    raise ValueError(f"'{model_arch}' needs square patches. 'DATA.PATCH_SIZE': {cfg.DATA.PATCH_SIZE}")
+                if cfg.LOSS.CONTRAST.ENABLE:
+                    raise ValueError(f"'LOSS.CONTRAST.ENABLE' is not supported by '{model_arch}'")
+                stride = token_size if cfg.MODEL.VIT_TOKEN_STRIDE <= 0 else cfg.MODEL.VIT_TOKEN_STRIDE
+                if stride > token_size or (token_size - stride) % 2 != 0:
+                    raise ValueError(
+                        f"'MODEL.VIT_TOKEN_STRIDE' ({stride}) must be <= the token size ({token_size}) and their "
+                        "difference even, so the image can be padded symmetrically"
+                    )
+                if cfg.DATA.PATCH_SIZE[0] % stride != 0:
+                    raise ValueError(
+                        f"'DATA.PATCH_SIZE' ({cfg.DATA.PATCH_SIZE[0]}) must be divisible by the ViT's token stride "
+                        f"({stride}, set by 'MODEL.VIT_TOKEN_STRIDE' or the token size)"
+                    )
+                if not check_value(cfg.MODEL.VIT_DROP_PATH_RATE):
+                    raise ValueError("'MODEL.VIT_DROP_PATH_RATE' not in [0, 1] range")
+                if model_arch == "dpt":
+                    depth = cfg.MODEL.VIT_NUM_LAYERS if custom_vit else {"vit_base_patch16": 12, "vit_large_patch16": 24, "vit_huge_patch14": 32, "celldino_vit": 24, "dinov3_vit": 24, "dinov3_vitb": 12}[vit_backbone]
+                    layers = list(cfg.MODEL.DPT.LAYERS)
+                    if len(layers) > 0 and (
+                        len(layers) != 4
+                        or any(b >= a for a, b in zip(layers[1:], layers[:-1]))
+                        or not 1 <= layers[0] <= layers[-1] <= depth
+                    ):
+                        raise ValueError(
+                            f"'MODEL.DPT.LAYERS' needs 4 increasing ViT blocks in [1, {depth}] (1-indexed), or to be "
+                            f"empty to space them evenly. Provided: {layers}"
+                        )
+                    if len(cfg.MODEL.DPT.REASSEMBLE_CHANNELS) not in [0, 4] or any(c <= 0 for c in cfg.MODEL.DPT.REASSEMBLE_CHANNELS):
+                        raise ValueError("'MODEL.DPT.REASSEMBLE_CHANNELS' needs to be empty or have 4 positive values")
+                    if cfg.MODEL.DPT.FEATURES < 2:
+                        raise ValueError("'MODEL.DPT.FEATURES' needs to be >= 2")
+                    if cfg.MODEL.DPT.READOUT not in ["project", "add", "ignore"]:
+                        raise ValueError("'MODEL.DPT.READOUT' not in ['project', 'add', 'ignore']")
+                else:
+                    if cfg.MODEL.VIT_READOUT.FEATURES < 1:
+                        raise ValueError("'MODEL.VIT_READOUT.FEATURES' needs to be >= 1")
+                    if cfg.MODEL.VIT_READOUT.REFINE_LAYERS < 0:
+                        raise ValueError("'MODEL.VIT_READOUT.REFINE_LAYERS' needs to be >= 0")
+                    if cfg.MODEL.VIT_READOUT.INPUT_SKIP and cfg.MODEL.VIT_READOUT.REFINE_LAYERS == 0:
+                        raise ValueError(
+                            "'MODEL.VIT_READOUT.INPUT_SKIP' needs 'MODEL.VIT_READOUT.REFINE_LAYERS' > 0, as the input "
+                            "image is concatenated before the refinement"
+                        )
 
             if vit_backbone == "sam3_vit":
                 if cfg.DATA.PATCH_SIZE[0] % token_size != 0:
@@ -3221,14 +3528,58 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                         "(1 channel), combine them into an RGB image (3 channels), or set 'MODEL.VIT_PRETRAINED_WEIGHTS' "
                         f"to '' to train from scratch with the {cfg.DATA.PATCH_SIZE[-1]} channels."
                     )
+            elif vit_backbone == "celldino_vit":
+                if cfg.PROBLEM.NDIM == "3D":
+                    raise ValueError(f"'{vit_backbone_var}' can not be 'celldino_vit' with 3D data.")
+                if cfg.DATA.PATCH_SIZE[-1] != 1:
+                    raise ValueError(
+                        f"'celldino_vit' needs 1 input channel, 'DATA.PATCH_SIZE' has {cfg.DATA.PATCH_SIZE[-1]}."
+                    )
+            elif vit_backbone in ["dinov3_vit", "dinov3_vitb"]:
+                if cfg.PROBLEM.NDIM == "3D":
+                    raise ValueError(f"'{vit_backbone_var}' can not be '{vit_backbone}' with 3D data.")
+                if _is_cellpose_dino_weights(cfg.MODEL.VIT_PRETRAINED_WEIGHTS):
+                    if cfg.DATA.PATCH_SIZE[-1] > 3:
+                        raise ValueError(
+                            "Cellpose-DINO's pretrained weights support up to 3 input channels, "
+                            f"'DATA.PATCH_SIZE' has {cfg.DATA.PATCH_SIZE[-1]}"
+                        )
+                    from biapy.models.vit_backbones.dinov3 import CELLPOSE_DINO_WEIGHTS
+
+                    expected = CELLPOSE_DINO_WEIGHTS.get(cfg.MODEL.VIT_PRETRAINED_WEIGHTS)
+                    if expected is not None and expected != vit_backbone:
+                        raise ValueError(
+                            f"'{cfg.MODEL.VIT_PRETRAINED_WEIGHTS}' weights need '{vit_backbone_var}' = '{expected}'"
+                        )
+                elif cfg.MODEL.VIT_PRETRAINED_WEIGHTS != "" and cfg.DATA.PATCH_SIZE[-1] not in [1, 3]:
+                    raise ValueError(
+                        "DINOv3's pretrained weights can only be loaded with 1 or 3 input channels, but "
+                        f"'DATA.PATCH_SIZE' has {cfg.DATA.PATCH_SIZE[-1]}. DINOv3 was trained on RGB images, and BiaPy "
+                        "can only adapt its patch embedding automatically when the input is grayscale (1 channel). "
+                        "Convert the data to 1 or 3 channels, or set 'MODEL.VIT_PRETRAINED_WEIGHTS' to '' to train "
+                        "from scratch."
+                    )
+            elif vit_backbone == "cellpose_sam_vit":
+                if cfg.PROBLEM.NDIM == "3D":
+                    raise ValueError(f"'{vit_backbone_var}' can not be 'cellpose_sam_vit' with 3D data.")
+                if cfg.MODEL.VIT_TOKEN_STRIDE not in [-1, 8]:
+                    raise ValueError("'MODEL.VIT_TOKEN_STRIDE' must be -1 or 8 with 'cellpose_sam_vit'")
+                if cfg.MODEL.VIT_PRETRAINED_WEIGHTS != "" and cfg.DATA.PATCH_SIZE[-1] > 3:
+                    raise ValueError(
+                        "Cellpose-SAM's pretrained weights support up to 3 input channels, "
+                        f"'DATA.PATCH_SIZE' has {cfg.DATA.PATCH_SIZE[-1]}"
+                    )
             elif cfg.MODEL.VIT_PRETRAINED_WEIGHTS != "":
                 raise ValueError(
-                    "'MODEL.VIT_PRETRAINED_WEIGHTS' can only be used when the ViT backbone is 'sam3_vit', as it is "
-                    f"the only one with pretrained weights available. '{vit_backbone_var}' is set to '{vit_backbone}'."
+                    "'MODEL.VIT_PRETRAINED_WEIGHTS' can only be used when the ViT backbone is 'sam3_vit', "
+                    f"'celldino_vit', 'dinov3_vit', 'dinov3_vitb' or 'cellpose_sam_vit', as those are the only ones with pretrained "
+                    "weights available. "
+                    f"'{vit_backbone_var}' is set to '{vit_backbone}'."
                 )
         elif cfg.MODEL.VIT_PRETRAINED_WEIGHTS != "":
             raise ValueError(
-                "'MODEL.VIT_PRETRAINED_WEIGHTS' can only be used with the 'vit' and 'unetr' architectures, but "
+                "'MODEL.VIT_PRETRAINED_WEIGHTS' can only be used with the 'vit', 'unetr', 'dpt' and 'vit_readout' "
+                "architectures, but "
                 f"'MODEL.ARCHITECTURE' is '{cfg.MODEL.ARCHITECTURE}'"
             )
             if not all([i == cfg.DATA.PATCH_SIZE[0] for i in cfg.DATA.PATCH_SIZE[:-1]]):
@@ -3277,11 +3628,13 @@ def check_configuration(cfg, jobname, check_data_paths=True):
 
             # 2. Single loop to validate divisibility and simulate downsampling
             for i in range(num_downsamplings):
+                # One factor for Y and X, or a (y, x) pair
                 yx_factor = yx_down_schedule[i]
+                yx_factor = list(yx_factor) if isinstance(yx_factor, (list, tuple)) else [yx_factor, yx_factor]
                 z_factor = z_down_schedule[i] if is_3d else 1
 
                 # Check divisibility using clean generator expressions
-                yx_invalid = any(dim % yx_factor != 0 or dim <= 2 for dim in current_yx)
+                yx_invalid = any(dim % f != 0 or dim <= 2 for dim, f in zip(current_yx, yx_factor))
                 z_invalid = is_3d and (current_z % z_factor != 0 or current_z <= 2)
 
                 if yx_invalid or z_invalid:
@@ -3299,7 +3652,7 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                     raise ValueError(m)
 
                 # Apply downsampling to prepare for the next level's check
-                current_yx = [dim // yx_factor for dim in current_yx]
+                current_yx = [dim // f for dim, f in zip(current_yx, yx_factor)]
                 current_z = current_z // z_factor
 
         if "hrnet" in model_arch:
@@ -3309,6 +3662,13 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 raise ValueError("'OCR' head is not available for 3D 'HRNET' models. Please choose another head type: 'ASPP', 'PSP' or 'FCN'")
         elif model_arch == "stunet":
             assert cfg.MODEL.STUNET.VARIANT in ['small', 'base', 'large', 'custom'], "'MODEL.STUNET.VARIANT' not in ['small', 'base', 'large', 'custom']"
+            if cfg.MODEL.STUNET.DEEP_SUPERVISION:
+                if cfg.PROBLEM.TYPE not in ["SEMANTIC_SEG", "INSTANCE_SEG", "DETECTION"]:
+                    raise ValueError(
+                        "'MODEL.STUNET.DEEP_SUPERVISION' can only be used in 'SEMANTIC_SEG', 'INSTANCE_SEG' and 'DETECTION' workflows"
+                    )
+                if cfg.PROBLEM.TYPE == "INSTANCE_SEG" and "E_offset" in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
+                    raise ValueError("'MODEL.STUNET.DEEP_SUPERVISION' can not be used with 'E_offset' in 'PROBLEM.INSTANCE_SEG.DATA_CHANNELS'")
             if cfg.MODEL.STUNET.VARIANT == "custom":
                 n_stages = len(cfg.MODEL.STUNET.DIMS)
                 assert len(cfg.MODEL.STUNET.DEPTH) == n_stages, (
@@ -3353,10 +3713,42 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             except ImportError:
                 raise ImportError("Please install safetensors package to be able to load .safetensors checkpoints")
 
-    if cfg.MODEL.SOURCE == "biapy" and not cfg.MODEL.LOAD_CHECKPOINT and not cfg.TRAIN.ENABLE and cfg.TEST.ENABLE:
+    # Built as Cellpose-SAM or Cellpose-DINO, its pretrained weights are the whole model, so it can be tested without a
+    # checkpoint
+    full_cellpose = (
+        cfg.MODEL.ARCHITECTURE == "vit_readout"
+        and (
+            (cfg.MODEL.VIT_MODEL == "cellpose_sam_vit" and cfg.MODEL.VIT_PRETRAINED_WEIGHTS != "")
+            or (
+                cfg.MODEL.VIT_MODEL in ["dinov3_vit", "dinov3_vitb"]
+                and cfg.MODEL.VIT_TOKEN_STRIDE == 8
+                and _is_cellpose_dino_weights(cfg.MODEL.VIT_PRETRAINED_WEIGHTS)
+            )
+        )
+        and cfg.MODEL.VIT_READOUT.FEATURES == 3
+        and cfg.MODEL.VIT_READOUT.REFINE_LAYERS == 0
+        and cfg.PROBLEM.TYPE == "INSTANCE_SEG"
+        and sorted(c for c in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS if c not in ["I", "We", "Sk"]) == ["F", "Gh", "Gv"]
+    )
+    if (
+        cfg.MODEL.SOURCE == "biapy"
+        and not cfg.MODEL.LOAD_CHECKPOINT
+        and not cfg.TRAIN.ENABLE
+        and cfg.TEST.ENABLE
+        and not full_cellpose
+        and not (cfg.PROBLEM.TRACKING.ENABLE and cfg.PROBLEM.TRACKING.MASKS_PATH)
+    ):
         raise ValueError("Seems that you want to test a model without training first. In this case, 'MODEL.LOAD_CHECKPOINT' needs to be set to True to load a pre-trained model.")
 
     assert cfg.MODEL.OUT_CHECKPOINT_FORMAT in ["pth", "safetensors"], "MODEL.OUT_CHECKPOINT_FORMAT not in ['pth', 'safetensors']"
+
+    ## NAFNet is always GAN-based ##
+    if cfg.MODEL.ARCHITECTURE == "nafnet":
+        if cfg.MODEL.NAFNET.ARCHITECTURE_D == "":
+            raise ValueError("'MODEL.ARCHITECTURE' is 'nafnet', which always requires a discriminator: set 'MODEL.NAFNET.ARCHITECTURE_D'.")
+        loss_names_upper = [str(n).upper() for n in cfg.LOSS.TYPE]
+        if "BCE" not in loss_names_upper and "HINGE" not in loss_names_upper:
+            raise ValueError("'MODEL.ARCHITECTURE' is 'nafnet', which always requires an adversarial term: include 'BCE' or 'HINGE' in 'LOSS.TYPE'.")
 
     ### Train ###
     ## Optimizers ##
@@ -3518,7 +3910,29 @@ def check_configuration(cfg, jobname, check_data_paths=True):
                 raise ValueError("cfg.AUGMENTOR.GRID_D_RANGE values not in [0, 1] range")
             if not check_value(cfg.AUGMENTOR.GRID_ROTATE):
                 raise ValueError("AUGMENTOR.GRID_ROTATE not in [0, 1] range")
-        if cfg.AUGMENTOR.ZOOM:
+        if cfg.AUGMENTOR.ZOOM_REFERENCE not in ["native", "image"]:
+            raise ValueError("AUGMENTOR.ZOOM_REFERENCE needs to be 'native' or 'image'")
+        if cfg.AUGMENTOR.ZOOM and cfg.AUGMENTOR.ZOOM_REFERENCE == "image":
+            if dim_count != 2:
+                raise ValueError("AUGMENTOR.ZOOM_REFERENCE 'image' is only supported in 2D")
+            if cfg.PROBLEM.TYPE == "CLASSIFICATION" or (
+                cfg.PROBLEM.TYPE == "SELF_SUPERVISED" and cfg.PROBLEM.SELF_SUPERVISED.PRETEXT_TASK == "masking"
+            ):
+                raise ValueError("AUGMENTOR.ZOOM_REFERENCE 'image' is not supported in this workflow")
+            if cfg.DATA.TRAIN.PATCH_SAMPLING != "random":
+                raise ValueError("AUGMENTOR.ZOOM_REFERENCE 'image' requires DATA.TRAIN.PATCH_SAMPLING = 'random'")
+            if cfg.DATA.TRAIN.PROBABILITY_MAP:
+                raise ValueError("AUGMENTOR.ZOOM_REFERENCE 'image' can't be combined with DATA.TRAIN.PROBABILITY_MAP")
+            if cfg.PROBLEM.TYPE == "INSTANCE_SEG" and any(
+                c in cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS for c in ("Gv", "Gh", "Gz")
+            ):
+                raise ValueError(
+                    "AUGMENTOR.ZOOM_REFERENCE 'image' can't be used with flow channels: the cells are rescaled to "
+                    "PROBLEM.INSTANCE_SEG.CELLPOSE.DIAM_MEAN instead"
+                )
+            if min(cfg.AUGMENTOR.ZOOM_RANGE) <= 0 or not check_value(cfg.AUGMENTOR.ZOOM_RANGE, (0, 1)):
+                raise ValueError("AUGMENTOR.ZOOM_RANGE values need to be in (0, 1] with ZOOM_REFERENCE 'image'")
+        elif cfg.AUGMENTOR.ZOOM:
             if not check_value(cfg.AUGMENTOR.ZOOM_RANGE, (0.1, 10)):
                 raise ValueError("AUGMENTOR.ZOOM_RANGE values needs to be between [0.1,10]")
             if cfg.AUGMENTOR.ZOOM_IN_Z and dim_count == 2:
@@ -3629,6 +4043,11 @@ def check_configuration(cfg, jobname, check_data_paths=True):
             )
 
 # Helper for common check
+def _is_cellpose_dino_weights(weights: str) -> bool:
+    """Whether 'MODEL.VIT_PRETRAINED_WEIGHTS' names a Cellpose-DINO checkpoint ("cpdino", "cpdino-vitb" or a copy)."""
+    return weights != "" and os.path.basename(weights).startswith("cpdino")
+
+
 def _assert_bool(d, k, ctx):
     assert k in d, f"'{ctx}' must have '{k}' key"
     assert isinstance(d[k], bool), f"'{ctx}' '{k}' must be a boolean"
@@ -4065,6 +4484,11 @@ def convert_old_model_cfg_to_current_version(old_cfg: dict) -> dict:
         if "W_BACKGROUND" in old_cfg["DATA"]:
             old_cfg["DATA"]["TRAIN"]["W_BACKGROUND"] = old_cfg["DATA"]["W_BACKGROUND"]
             del old_cfg["DATA"]["W_BACKGROUND"]
+        # DATA.TRAIN.EXTRACT_RANDOM_PATCH became DATA.TRAIN.PATCH_SAMPLING ("tiles" / "random")
+        if "TRAIN" in old_cfg["DATA"] and "EXTRACT_RANDOM_PATCH" in old_cfg["DATA"]["TRAIN"]:
+            random_patch = old_cfg["DATA"]["TRAIN"].pop("EXTRACT_RANDOM_PATCH")
+            if "PATCH_SAMPLING" not in old_cfg["DATA"]["TRAIN"]:
+                old_cfg["DATA"]["TRAIN"]["PATCH_SAMPLING"] = "random" if random_patch else "tiles"
         if "TRAIN" in old_cfg["DATA"]:
             if "MINIMUM_FOREGROUND_PER" in old_cfg["DATA"]["TRAIN"]:
                 min_fore = old_cfg["DATA"]["TRAIN"]["MINIMUM_FOREGROUND_PER"]
@@ -4105,28 +4529,23 @@ def convert_old_model_cfg_to_current_version(old_cfg: dict) -> dict:
                         ]
                         del old_cfg["DATA"]["NORMALIZATION"]["PERC_UPPER"]
 
-                if (
-                    "LOWER_VALUE" in old_cfg["DATA"]["NORMALIZATION"]["PERC_CLIP"] 
-                    and not isinstance(old_cfg["DATA"]["NORMALIZATION"]["PERC_CLIP"]["LOWER_VALUE"], list)
-                ):
-                    old_cfg["DATA"]["NORMALIZATION"]["PERC_CLIP"]["LOWER_VALUE"] = [old_cfg["DATA"]["NORMALIZATION"]["PERC_CLIP"]["LOWER_VALUE"]]
-
-                if (
-                    "UPPER_VALUE" in old_cfg["DATA"]["NORMALIZATION"]["PERC_CLIP"] 
-                    and not isinstance(old_cfg["DATA"]["NORMALIZATION"]["PERC_CLIP"]["UPPER_VALUE"], list)
-                ):
-                    old_cfg["DATA"]["NORMALIZATION"]["PERC_CLIP"]["UPPER_VALUE"] = [old_cfg["DATA"]["NORMALIZATION"]["PERC_CLIP"]["UPPER_VALUE"]]
-            if "ZERO_MEAN_UNIT_VAR" in old_cfg["DATA"]["NORMALIZATION"]:
-                if (
-                    "MEAN_VAL" in old_cfg["DATA"]["NORMALIZATION"]["ZERO_MEAN_UNIT_VAR"]
-                    and not isinstance(old_cfg["DATA"]["NORMALIZATION"]["ZERO_MEAN_UNIT_VAR"]["MEAN_VAL"], list)
-                ):
-                    old_cfg["DATA"]["NORMALIZATION"]["ZERO_MEAN_UNIT_VAR"]["MEAN_VAL"] = [old_cfg["DATA"]["NORMALIZATION"]["ZERO_MEAN_UNIT_VAR"]["MEAN_VAL"]]
-                if (
-                    "STD_VAL" in old_cfg["DATA"]["NORMALIZATION"]["ZERO_MEAN_UNIT_VAR"]
-                    and not isinstance(old_cfg["DATA"]["NORMALIZATION"]["ZERO_MEAN_UNIT_VAR"]["STD_VAL"], list)
-                ):
-                    old_cfg["DATA"]["NORMALIZATION"]["ZERO_MEAN_UNIT_VAR"]["STD_VAL"] = [old_cfg["DATA"]["NORMALIZATION"]["ZERO_MEAN_UNIT_VAR"]["STD_VAL"]]   
+            # These were single values; now they are lists (one value, or one per channel). The wizard passes them
+            # as tuples, and configurations it wrote before handling that have them nested ([[-1.0]])
+            for group, key in [
+                ("PERC_CLIP", "LOWER_VALUE"),
+                ("PERC_CLIP", "UPPER_VALUE"),
+                ("ZERO_MEAN_UNIT_VAR", "MEAN_VAL"),
+                ("ZERO_MEAN_UNIT_VAR", "STD_VAL"),
+            ]:
+                node = old_cfg["DATA"]["NORMALIZATION"].get(group)
+                if not isinstance(node, dict) or key not in node:
+                    continue
+                val = node[key]
+                if not isinstance(val, (list, tuple)):
+                    val = [val]
+                if len(val) == 1 and isinstance(val[0], (list, tuple)):
+                    val = val[0]
+                node[key] = list(val)
             if "MEASURE_BY" in old_cfg["DATA"]["NORMALIZATION"]:
                 del old_cfg["DATA"]["NORMALIZATION"]["MEASURE_BY"]
 
@@ -4147,6 +4566,24 @@ def convert_old_model_cfg_to_current_version(old_cfg: dict) -> dict:
                     del old_cfg["DATA"]["NORMALIZATION"]["CUSTOM_MODE"]
                 if "APPLICATION_MODE" in old_cfg["DATA"]["NORMALIZATION"]:
                     del old_cfg["DATA"]["NORMALIZATION"]["APPLICATION_MODE"]
+
+    # CELLPOSE.SCALE_RANGE and AUGMENTOR.RANDOM_RESIZED_CROP were replaced by AUGMENTOR.ZOOM
+    inst = old_cfg.get("PROBLEM", {}).get("INSTANCE_SEG", {})
+    cellpose = inst.get("CELLPOSE", {})
+    if "SCALE_RANGE" in cellpose:
+        scale_range = float(cellpose.pop("SCALE_RANGE"))
+        extra = (inst.get("DATA_CHANNELS_EXTRA_OPTS") or [{}])[0] or {}
+        omnipose = any((extra.get(c) or {}).get("gradient_type") == "omnipose" for c in ("Gv", "Gh", "Gz"))
+        flows = any(c in inst.get("DATA_CHANNELS", []) for c in ("Gv", "Gh", "Gz"))
+        if scale_range > 0 and flows and not omnipose and float(cellpose.get("DIAM_MEAN", 30.0)) > 0:
+            old_cfg.setdefault("AUGMENTOR", {}).update(
+                {"ZOOM": True, "ZOOM_RANGE": (1 - scale_range / 2, 1 + scale_range / 2), "ZOOM_PROB": 1.0}
+            )
+    aug = old_cfg.get("AUGMENTOR", {})
+    rrc_range = aug.pop("RANDOM_RESIZED_CROP_SCALE_RANGE", (0.7, 0.95))
+    rrc_prob = aug.pop("RANDOM_RESIZED_CROP_PROB", 0.5)
+    if aug.pop("RANDOM_RESIZED_CROP", False):
+        aug.update({"ZOOM": True, "ZOOM_REFERENCE": "image", "ZOOM_RANGE": rrc_range, "ZOOM_PROB": rrc_prob})
 
     if "AUGMENTOR" in old_cfg:
         if "DA_PROB" in old_cfg["AUGMENTOR"]:
@@ -4228,8 +4665,19 @@ def convert_old_model_cfg_to_current_version(old_cfg: dict) -> dict:
             old_cfg["MODEL"]["CONV_LAYERS"] = old_cfg["MODEL"]["CONVNEXT_LAYERS"]
             del old_cfg["MODEL"]["CONVNEXT_LAYERS"]
         if "UNETR_DEC_ACTIVATION" in old_cfg["MODEL"]:
-            old_cfg["MODEL"]["ACTIVATION"] = old_cfg["MODEL"]["UNETR_DEC_ACTIVATION"]
+            # 'MODEL.UNETR_DEC_ACTIVATION' existed until v3.7.0 and only applied to UNETR (the rest of the
+            # models used 'MODEL.ACTIVATION'), so only in that case it replaces 'MODEL.ACTIVATION'
+            arch = str(old_cfg["MODEL"].get("ARCHITECTURE", "unet")).lower()
+            if arch == "unetr":
+                old_cfg["MODEL"]["ACTIVATION"] = old_cfg["MODEL"]["UNETR_DEC_ACTIVATION"]
             del old_cfg["MODEL"]["UNETR_DEC_ACTIVATION"]
+
+            # Before v3.7.0 these models ignored 'MODEL.LARGER_IO' and 'MODEL.ISOTROPY'
+            if arch in ["unet", "attention_unet", "resunet++"]:
+                if "LARGER_IO" in old_cfg["MODEL"]:
+                    old_cfg["MODEL"]["LARGER_IO"] = False
+                if "ISOTROPY" in old_cfg["MODEL"]:
+                    old_cfg["MODEL"]["ISOTROPY"] = [True] * len(old_cfg["MODEL"]["ISOTROPY"])
         if "UNETR_DEC_KERNEL_SIZE" in old_cfg["MODEL"]:
             old_cfg["MODEL"]["KERNEL_SIZE"] = old_cfg["MODEL"]["UNETR_DEC_KERNEL_SIZE"]
             del old_cfg["MODEL"]["UNETR_DEC_KERNEL_SIZE"]
@@ -4394,9 +4842,81 @@ def convert_old_model_cfg_to_current_version(old_cfg: dict) -> dict:
         if "LWR_Y_FILE" in old_cfg["PATHS"]:
             del old_cfg["PATHS"]["LWR_Y_FILE"]
         if "UPR_Y_FILE" in old_cfg["PATHS"]:
-            del old_cfg["PATHS"]["UPR_Y_FILE"]  
+            del old_cfg["PATHS"]["UPR_Y_FILE"]
+
+    _convert_old_loss_type_to_list(old_cfg)
 
     return old_cfg
+
+
+def _convert_old_loss_type_to_list(old_cfg: dict) -> None:
+    """
+    Convert a pre-list-format ``LOSS.TYPE`` (a single combo string, e.g. ``"W_MAE_SSIM"`` or
+    ``"CYCLEGAN"``) into the current list format (``LOSS.TYPE`` a list of individually-weighted
+    loss names, ``LOSS.WEIGHTS`` the matching list of weights). No-op if ``LOSS.TYPE`` is absent,
+    empty, or already a list. Mutates ``old_cfg`` in place.
+
+    Parameters
+    ----------
+    old_cfg : dict
+        Raw (pre-merge) configuration dict.
+    """
+    loss_cfg = old_cfg.get("LOSS")
+    if not isinstance(loss_cfg, dict):
+        return
+    old_type = loss_cfg.get("TYPE")
+    if not isinstance(old_type, str) or old_type == "":
+        return
+
+    old_weights = list(loss_cfg.get("WEIGHTS", []))
+    cyclegan_cfg = loss_cfg.get("CYCLEGAN", {})
+
+    def cyclegan_to_list():
+        # Converts old LOSS.CYCLEGAN.LAMBDA_*/DELTA_MSE/ALPHA_PERCEPTUAL/GAMMA_SSIM/GAN_TYPE into
+        # LOSS.TYPE/LOSS.WEIGHTS. LOSS.CYCLEGAN -> LOSS.GAN, keeping only R1_GAMMA/ADAPTIVE_GAN_WEIGHT.
+        defaults = {
+            "LAMBDA_GAN": 1.0, "LAMBDA_RECON": 10.0, "LAMBDA_CHARB": 0.0, "DELTA_MSE": 0.0,
+            "ALPHA_PERCEPTUAL": 0.0, "LAMBDA_LPIPS": 0.0, "GAMMA_SSIM": 1.0, "LAMBDA_LAP": 0.0,
+            "LAMBDA_EDGE": 0.0, "LAMBDA_FFT": 0.0, "LAMBDA_RFFT": 0.0,
+        }
+        vals = {k: cyclegan_cfg.get(k, v) for k, v in defaults.items()}
+        vals["LAMBDA_LAP"] += vals.pop("LAMBDA_EDGE")  # same computation, single "LAPLACIAN" name
+        gan_name = str(cyclegan_cfg.get("GAN_TYPE", "bce")).upper()
+        name_by_key = {
+            "LAMBDA_RECON": "MAE", "LAMBDA_CHARB": "CHARBONNIER", "DELTA_MSE": "MSE",
+            "ALPHA_PERCEPTUAL": "VGG", "LAMBDA_LPIPS": "LPIPS", "GAMMA_SSIM": "SSIM",
+            "LAMBDA_LAP": "LAPLACIAN", "LAMBDA_FFT": "FFT",
+            "LAMBDA_RFFT": "RFFT", "LAMBDA_GAN": gan_name,
+        }
+        names, weights = [], []
+        for key, name in name_by_key.items():
+            if vals[key] != 0:
+                names.append(name)
+                weights.append(vals[key])
+        for key in list(defaults) + ["GAN_TYPE"]:
+            cyclegan_cfg.pop(key, None)
+        loss_cfg.pop("CYCLEGAN", None)
+        loss_cfg["GAN"] = cyclegan_cfg
+        return names, weights
+
+    new_names, new_weights = None, None
+    if old_type == "CYCLEGAN":
+        new_names, new_weights = cyclegan_to_list()
+    elif old_type == "W_CE_DICE":
+        w = (old_weights + [1.0, 1.0])[:2]
+        new_names, new_weights = ["DICE", "CE"], w
+    elif old_type == "W_MAE_SSIM":
+        w = (old_weights + [1.0, 1.0])[:2]
+        new_names, new_weights = ["MAE", "SSIM"], w
+    elif old_type == "W_MSE_SSIM":
+        w = (old_weights + [1.0, 1.0])[:2]
+        new_names, new_weights = ["MSE", "SSIM"], w
+    else:
+        # A single bare name ("CE", "DICE", "MAE", "MSE", "SSIM") -- unambiguous either way.
+        new_names, new_weights = [old_type], [1.0]
+
+    loss_cfg["TYPE"] = new_names
+    loss_cfg["WEIGHTS"] = new_weights
 
 def diff_between_configs(old_dict: Dict | Config, new_dict: Dict | Config, path: str=""):
     """

@@ -33,10 +33,11 @@ import torch.backends.cudnn as cudnn
 from tensorboardX import SummaryWriter
 from pathlib import Path
 from yacs.config import CfgNode as CN
-from functools import partial
+from functools import partial, wraps
 import collections.abc
 import gc
 from typing import (
+    Dict,
     Optional,
     Tuple,
     List,
@@ -60,7 +61,8 @@ def _biapy_print(*args, **kwargs):
     """
     Timestamped ``print`` that only emits on the master process (or when ``force=True``).
 
-    Installed as ``builtins.print`` by :func:`setup_for_distributed`.
+    Installed as ``builtins.print`` by :func:`setup_for_distributed`. Only BiaPy's output gets this behaviour (see
+    :func:`_is_biapy_output`): the prints of the program BiaPy is embedded in stay as they were.
 
     This must stay a module-level function named exactly as it is bound here, and must NOT be a
     closure defined inside ``setup_for_distributed``: libraries that introspect ``builtins.print``
@@ -71,11 +73,47 @@ def _biapy_print(*args, **kwargs):
     imported after this override has run.
     """
     force = kwargs.pop("force", False)
+    # The program BiaPy is embedded in keeps its own print
+    if not _is_biapy_output(kwargs.get("file")):
+        return original_print(*args, **kwargs)
     force = force or (get_world_size() > 8)
     if _print_is_master or force:
         now = datetime.datetime.now().time()
-        original_print("[{}] ".format(now), end="")  # print with time stamp
+        original_print("[{}] ".format(now), end="", file=kwargs.get("file"))  # print with time stamp
         original_print(*args, **kwargs)
+
+
+def _is_biapy_output(file) -> bool:
+    """
+    Whether a ``print`` (to ``file``, None for stdout) is BiaPy's output: called from BiaPy's code, or by any code
+    (e.g. a library BiaPy uses) in the thread BiaPy is running in, while it redirects that thread's output.
+    """
+    caller = sys._getframe(2).f_globals.get("__name__", "")
+    if caller == "biapy" or caller.startswith("biapy."):
+        return True
+    redirects = getattr(sys.stdout if file is None else file, "redirects_current_thread", None)
+    return redirects is not None and redirects()
+
+
+def restore_std_streams_on_error(func):
+    """
+    Decorator that puts back the ``sys.stdout``/``sys.stderr`` found on entry if ``func`` raises.
+
+    For functions that redirect them while running (e.g. the :class:`biapy.BiaPy` constructor,
+    which sends its output to a buffer, the run log or /dev/null): without it, the error raised
+    and everything printed afterwards would be swallowed.
+    """
+
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        prev_out, prev_err = sys.stdout, sys.stderr
+        try:
+            return func(*args, **kwargs)
+        except BaseException:
+            sys.stdout, sys.stderr = prev_out, prev_err
+            raise
+
+    return wrapper
 
 
 def setup_for_distributed(is_master):
@@ -228,6 +266,14 @@ def init_devices(args, cfg):
             # so the gpu_number is only used to know if we want to use GPU or not
             device = torch.device(f"cuda")
             print(f"**** Using GPU: '{device}' for training")
+        elif str(args.gpu).strip().lower() == "mps":
+            # Apple Silicon's GPU ("--gpu mps"). Before, it fell to 'SYSTEM.DEVICE' ("cpu" by default) and ran on the CPU
+            if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+                device = torch.device("mps")
+                print(f"**** Using Apple Silicon GPU: '{device}' for training")
+            else:
+                device = torch.device(cfg.SYSTEM.DEVICE)
+                print(f"WARNING: the Apple Silicon GPU ('mps') is not available in this PyTorch installation. Using '{device}'")
         else:
             device = torch.device(cfg.SYSTEM.DEVICE)  # e.g. "cpu"
             print(f"**** Using '{device}' for training")
@@ -513,6 +559,97 @@ def get_checkpoint_path(cfg, jobname):
             raise NotImplementedError
     return resume
 
+# Layer renames done after BiaPy v3.6.8, when U-Net like models started to support separated decoders
+# per head (decoder layers are now wrapped in a list with one entry per decoder) and the output layers
+# were unified under 'heads'. Each entry is (regex of the old key, replacement).
+OLD_CHECKPOINT_KEY_RENAMES = [
+    (r"^up_path\.(\d+)\.", r"up_paths.0.\1."),
+    (r"^attentions\.(\d+)\.(?!\d)", r"attentions.0.\1."),
+    (r"^aspp_out\.(?!\d)", r"aspp_out.0."),
+    (r"^conv_out\.(?!\d)", r"conv_out.0."),
+    (r"^last_block\.(?!conv1\.|batchnorm\.)", r"heads.0."),
+    (r"^last_class_head\.", r"heads.1."),
+]
+
+
+def adapt_old_checkpoint_state_dict(
+    checkpoint_state_dict: Dict, model: torch.nn.Module, biapy_version: Optional[str] = None
+) -> Dict:
+    """
+    Adapt the state dict of a checkpoint created with an older BiaPy version to the current model definition.
+
+    It is intended to be called only when the checkpoint can not be loaded directly. The following changes are
+    handled:
+
+    - Layer renames listed in ``OLD_CHECKPOINT_KEY_RENAMES`` (e.g. ``up_path.N`` -> ``up_paths.0.N`` and
+      ``last_block`` -> ``heads.0``). A key is only renamed if the new name exists in the model with the
+      same shape.
+    - MultiResUNet's old output layer (``last_block``), a convolution followed by batch normalization, which
+      is folded into the current single convolution head (``heads.0``).
+
+    Parameters
+    ----------
+    checkpoint_state_dict : dict
+        State dict stored in the checkpoint.
+
+    model : nn.Module
+        Model (unwrapped if DDP is used) the weights are going to be loaded into.
+
+    biapy_version : str, optional
+        BiaPy version that created the checkpoint. Only used for printing.
+
+    Returns
+    -------
+    dict
+        Adapted state dict.
+    """
+    print(
+        "Trying to adapt the checkpoint (created with BiaPy {}) to the current model definition . . .".format(
+            biapy_version if biapy_version else "unknown version"
+        )
+    )
+    model_state_dict = model.state_dict()
+
+    def fits_model(key, value):
+        return key in model_state_dict and torch.is_tensor(value) and value.shape == model_state_dict[key].shape
+
+    adapted_state_dict = {}
+    renamed = 0
+    for k, v in checkpoint_state_dict.items():
+        new_k = k
+        for pattern, replacement in OLD_CHECKPOINT_KEY_RENAMES:
+            new_k = re.sub(pattern, replacement, new_k)
+        if new_k != k and k not in model_state_dict and fits_model(new_k, v):
+            renamed += 1
+        else:
+            new_k = k
+        adapted_state_dict[new_k] = v
+
+    # MultiResUNet: old output layer was 'Conv_batchnorm' (conv + batch norm, without activation). The batch
+    # norm in inference mode is an affine transformation so it can be folded into the convolution
+    bn_keys = ["last_block.batchnorm." + x for x in ["weight", "bias", "running_mean", "running_var"]]
+    if "last_block.conv1.weight" in adapted_state_dict and "heads.0.weight" in model_state_dict:
+        w = adapted_state_dict["last_block.conv1.weight"]
+        b = adapted_state_dict.get("last_block.conv1.bias", torch.zeros(w.shape[0], dtype=w.dtype, device=w.device))
+        if all(x in adapted_state_dict for x in bn_keys):
+            gamma, beta, mean, var = [adapted_state_dict[x] for x in bn_keys]
+            scale = gamma / torch.sqrt(var + 1e-5)
+            w = w * scale.view(-1, *([1] * (w.dim() - 1)))
+            b = (b - mean) * scale + beta
+            folded_keys = bn_keys + ["last_block.batchnorm.num_batches_tracked"]
+        else:
+            folded_keys = []
+        if fits_model("heads.0.weight", w) and fits_model("heads.0.bias", b):
+            for x in ["last_block.conv1.weight", "last_block.conv1.bias"] + folded_keys:
+                adapted_state_dict.pop(x, None)
+            adapted_state_dict["heads.0.weight"], adapted_state_dict["heads.0.bias"] = w, b
+            renamed += 1
+            print("Old MultiResUNet output layer converted into 'heads.0'")
+
+    print("{} layers renamed to match the current model definition".format(renamed))
+    return adapted_state_dict
+
+
 def load_model_checkpoint(cfg, jobname, model_without_ddp, device, optimizer=None, just_extract_checkpoint_info=False, skip_unmatched_layers=False) -> Tuple[int | CN | None, str | None]:
     """
     Load a model checkpoint from disk.
@@ -609,7 +746,21 @@ def load_model_checkpoint(cfg, jobname, model_without_ddp, device, optimizer=Non
         checkpoint_state_dict = checkpoint
 
     if not skip_unmatched_layers:
-        model_without_ddp.load_state_dict(checkpoint_state_dict, strict=True)
+        try:
+            model_without_ddp.load_state_dict(checkpoint_state_dict, strict=True)
+        except RuntimeError as e:
+            # The checkpoint may come from an older BiaPy version where some layers had different names
+            print("The checkpoint could not be loaded directly into the model. It may have been created with an older BiaPy version.")
+            biapy_version = str(checkpoint["biapy_version"]) if "biapy_version" in checkpoint else None
+            adapted_state_dict = adapt_old_checkpoint_state_dict(checkpoint_state_dict, model_without_ddp, biapy_version)
+            try:
+                model_without_ddp.load_state_dict(adapted_state_dict, strict=True)
+            except RuntimeError as e2:
+                raise RuntimeError(
+                    "The checkpoint could not be loaded, even after trying to adapt it from an older BiaPy version. "
+                    "Errors after the adaptation:\n{}".format(e2)
+                ) from e
+            print("Checkpoint adapted successfully!")
     else:
         # Filter out layers with mismatched shapes
         filtered_state_dict = {}
@@ -733,6 +884,191 @@ def to_numpy_format(x, axes_order_back):
     return x.permute(axes_order_back).cpu().numpy()
 
 
+# Colours of "labels" preview panels; label 0 is black
+PREVIEW_LABEL_COLORS = [
+    "#000000", "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f",
+    "#bcbd22", "#17becf", "#aec7e8", "#ffbb78", "#98df8a", "#ff9896", "#c5b0d5", "#c49c94", "#f7b6d2",
+    "#dbdb8d", "#9edae5",
+]
+
+_ACTIVATION_RANGES = {
+    "sigmoid": (0.0, 1.0),
+    "ce_sigmoid": (0.0, 1.0),
+    "softmax": (0.0, 1.0),
+    "ce_softmax": (0.0, 1.0),
+    "tanh": (-1.0, 1.0),
+}
+
+
+def activation_value_range(activation: str) -> Optional[Tuple[float, float]]:
+    """Output range of ``activation``, or None if unbounded."""
+    return _ACTIVATION_RANGES.get(str(activation).lower())
+
+
+def preview_panel(
+    title: str,
+    channels: List[int],
+    mode: str = "gray",
+    value_range: Optional[Tuple[float, float]] = None,
+    key: Optional[str] = None,
+) -> Dict:
+    """
+    Training-preview panel: a 2D view of some channels of a (H, W, C) image.
+
+    mode: "gray", "mean" (mean of the channels), "labels" (argmax, or the values of a single channel)
+    or "rgb". ``value_range`` fixes the contrast. ``key`` pairs GT and prediction panels (default: ``title``).
+    """
+    assert mode in ("gray", "mean", "labels", "rgb"), f"Unknown preview mode '{mode}'"
+    return {
+        "title": title,
+        "key": title if key is None else key,
+        "channels": [int(c) for c in channels],
+        "mode": mode,
+        "range": [float(v) for v in value_range] if value_range is not None else None,
+    }
+
+
+def _channel_family(name: str) -> Tuple[str, bool]:
+    """'R_12' -> ('R', False), 'Db_bin3' -> ('Db', True), 'B' -> ('B', False)."""
+    m = re.match(r"^(.*?)_(bin)?\d+$", name)
+    if m is None:
+        return name, False
+    return m.group(1), m.group(2) is not None
+
+
+def build_preview_spec(
+    n_channels: int,
+    mode: str = "split",
+    class_channels: int = 0,
+    channel_names: Optional[List[str]] = None,
+    value_ranges: Optional[List[Optional[Tuple[float, float]]]] = None,
+    name: str = "",
+) -> List[Dict]:
+    """
+    Panels to preview an image with ``n_channels`` channels.
+
+    mode:
+      - "split": a panel per channel. Channels named "<x>_<i>" are grouped: up to 4 split, more averaged,
+        "<x>_bin<i>" argmaxed. The last ``class_channels`` channels are argmaxed into a "class" panel.
+      - "argmax": one labels panel (or the channel itself if there is only one).
+      - "labels": a labels panel per channel.
+      - "composite": gray with 1 channel, RGB with 3, otherwise "split".
+    """
+    if n_channels <= 0:
+        return []
+    names = list(channel_names) if channel_names is not None and len(channel_names) == n_channels else None
+    ranges = list(value_ranges) if value_ranges is not None and len(value_ranges) == n_channels else [None] * n_channels
+
+    def title(c: int) -> str:
+        if names is not None:
+            return names[c]
+        return name if n_channels == 1 else f"ch{c}"
+
+    def common_range(chs: List[int]) -> Optional[Tuple[float, float]]:
+        rs = {tuple(ranges[c]) if ranges[c] is not None else None for c in chs}
+        return rs.pop() if len(rs) == 1 else None
+
+    if mode == "composite":
+        if n_channels == 1:
+            return [preview_panel(title(0), [0], "gray", ranges[0])]
+        if n_channels == 3:
+            return [preview_panel(name, [0, 1, 2], "rgb", common_range([0, 1, 2]))]
+        mode = "split"
+
+    if mode == "argmax":
+        if n_channels == 1:
+            return [preview_panel(title(0), [0], "gray", ranges[0])]
+        return [preview_panel(name, list(range(n_channels)), "labels")]
+
+    if mode == "labels":
+        return [preview_panel(title(c), [c], "labels") for c in range(n_channels)]
+
+    panels: List[Dict] = []
+    n_plain = n_channels - class_channels if 0 < class_channels <= n_channels else n_channels
+    c = 0
+    while c < n_plain:
+        family, is_bin = _channel_family(names[c]) if names is not None else (None, False)
+        end = c + 1
+        if family is not None:
+            while end < n_plain and _channel_family(names[end]) == (family, is_bin):
+                end += 1
+        chs = list(range(c, end))
+        if len(chs) == 1:
+            panels.append(preview_panel(title(c), chs, "gray", ranges[c]))
+        elif is_bin:
+            panels.append(preview_panel(family, chs, "labels"))
+        elif len(chs) <= 4:
+            panels += [preview_panel(title(k), [k], "gray", ranges[k]) for k in chs]
+        else:
+            panels.append(preview_panel(f"{family} (mean of {len(chs)})", chs, "mean", common_range(chs), key=family))
+        c = end
+    if n_plain < n_channels:
+        panels.append(preview_panel("class", list(range(n_plain, n_channels)), "labels"))
+    return panels
+
+
+def build_preview_rows(input_panels: List[Dict], gt_panels: List[Dict], pred_panels: List[Dict]) -> List[Dict]:
+    """
+    One row per prediction panel with its GT panel (same key, otherwise in order if the counts match).
+    Unmatched GT panels get their own rows; input panels fill the input column from the top.
+
+    Each row: ``{"label": str, "input": int|None, "gt": int|None, "pred": int|None}`` (panel indexes).
+    """
+    gt_for_pred: List[Optional[int]] = [None] * len(pred_panels)
+    used = set()
+    for i, p in enumerate(pred_panels):
+        for j, g in enumerate(gt_panels):
+            if j not in used and g["key"] == p["key"]:
+                gt_for_pred[i] = j
+                used.add(j)
+                break
+    free_pred = [i for i in range(len(pred_panels)) if gt_for_pred[i] is None]
+    free_gt = [j for j in range(len(gt_panels)) if j not in used]
+    if free_pred and len(free_pred) == len(free_gt):
+        for i, j in zip(free_pred, free_gt):
+            gt_for_pred[i] = j
+        free_gt = []
+
+    rows = [
+        {"label": p["title"] or (gt_panels[gt_for_pred[i]]["title"] if gt_for_pred[i] is not None else ""),
+         "input": None, "gt": gt_for_pred[i], "pred": i}
+        for i, p in enumerate(pred_panels)
+    ]
+    rows += [{"label": gt_panels[j]["title"], "input": None, "gt": j, "pred": None} for j in free_gt]
+    for k in range(len(input_panels)):
+        if k == len(rows):
+            rows.append({"label": "", "input": None, "gt": None, "pred": None})
+        rows[k]["input"] = k
+    for r in rows:
+        if r["pred"] is None and r["gt"] is None and r["input"] is not None and len(input_panels) > 1:
+            r["label"] = input_panels[r["input"]]["title"]
+    return rows
+
+
+def render_preview_panel(arr: NDArray, panel: Dict) -> NDArray:
+    """
+    Render a panel of a (H, W, C) slice: float (H, W) for "gray"/"mean", float RGB in [0, 1] for "rgb" and
+    uint8 RGB with ``PREVIEW_LABEL_COLORS`` for "labels".
+    """
+    chs = [c for c in panel["channels"] if c < arr.shape[-1]]
+    data = arr[..., chs].astype(np.float32)
+    mode = panel["mode"]
+    if mode == "gray":
+        return data[..., 0]
+    if mode == "mean":
+        return data.mean(axis=-1)
+    if mode == "rgb":
+        out = np.zeros(data.shape[:-1] + (3,), dtype=np.float32)
+        for k in range(min(3, data.shape[-1])):
+            lo, hi = panel["range"] if panel["range"] is not None else (float(data[..., k].min()), float(data[..., k].max()))
+            out[..., k] = np.clip((data[..., k] - lo) / (hi - lo if hi > lo else 1.0), 0, 1)
+        return out
+    labels = np.argmax(data, axis=-1) if data.shape[-1] > 1 else np.rint(data[..., 0]).astype(np.int64)
+    palette = np.array([[int(c[i : i + 2], 16) for i in (1, 3, 5)] for c in PREVIEW_LABEL_COLORS], dtype=np.uint8)
+    labels = np.where(labels > 0, (labels - 1) % (len(palette) - 1) + 1, 0)
+    return palette[labels]
+
+
 def crop_border_numpy(arr: NDArray, border: List[int], has_channel_axis: bool = False) -> NDArray:
     """
     Crop ``border[i]`` pixels/voxels off both sides of each leading spatial axis of `arr`.
@@ -767,6 +1103,54 @@ def crop_border_numpy(arr: NDArray, border: List[int], has_channel_axis: bool = 
     if has_channel_axis:
         slices = slices + (slice(None),)
     return arr[slices]
+
+
+def blackout_border_numpy(arr: NDArray, border: List[int], has_channel_axis: bool = False) -> NDArray:
+    """
+    Zero out the ``border[i]``-pixel/voxel frame of each leading spatial axis of `arr`, keeping
+    its original shape.
+
+    Same purpose as ``crop_border_numpy`` (excluding the border region from evaluation, see
+    ``TEST.EVAL_BORDER_CROP``), but for object-level instance matching, where shrinking the array
+    would also shrink whatever is derived from it for visual inspection (e.g. the TP/FP/FN color
+    map). Since object matching (``biapy.utils.matching.matching``) already discards background
+    (label 0) from its stats, zeroing the border gives the same matching numbers as
+    ``crop_border_numpy`` while keeping the full-size canvas -- unlike pixel-wise metrics (IoU,
+    MAE, ...), which must use ``crop_border_numpy``/``crop_border_tensor`` instead, since zeroing
+    would count the blacked-out background as a (trivially correct) prediction.
+
+    Parameters
+    ----------
+    arr : NDArray
+        Array whose leading axes are spatial (``(z, y, x, ...)`` or ``(y, x, ...)``), optionally
+        followed by a trailing channel axis left untouched.
+
+    border : list of int
+        Per-spatial-axis border width, zeroed symmetrically on both sides, e.g. ``[z, y, x]``
+        (3D) or ``[y, x]`` (2D). Must match the number of spatial axes in `arr`.
+
+    has_channel_axis : bool, optional
+        Whether `arr`'s last axis is a channel axis to leave uncropped.
+
+    Returns
+    -------
+    NDArray
+        A copy of `arr` with the border region set to 0.
+    """
+    spatial_ndim = arr.ndim - 1 if has_channel_axis else arr.ndim
+    assert len(border) == spatial_ndim, (
+        f"Border crop {border} does not match the {spatial_ndim} spatial axes of an array with shape {arr.shape}"
+    )
+    out = arr.copy()
+    for axis, b in enumerate(border):
+        if b <= 0:
+            continue
+        slices: List[slice] = [slice(None)] * out.ndim
+        slices[axis] = slice(0, b)
+        out[tuple(slices)] = 0
+        slices[axis] = slice(out.shape[axis] - b, out.shape[axis])
+        out[tuple(slices)] = 0
+    return out
 
 
 def crop_border_tensor(tensor: torch.Tensor, border: List[int]) -> torch.Tensor:
@@ -1196,6 +1580,11 @@ def os_walk_clean(
         parts = re.findall(r'\d+|\D+', s)
         # Pad numeric chunks so '2' < '10' < '100'
         return [p.zfill(10) if p.isdigit() else p.lower() for p in parts]
+
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"os_walk_clean: path does not exist: '{path}'")
+    if not os.path.isdir(path):
+        raise NotADirectoryError(f"os_walk_clean: path is not a directory: '{path}'")
 
     for root, dirs, files in os.walk(path):
         dirs[:]  = [d for d in dirs  if d not in exclude_dirs and not d.startswith('.')]

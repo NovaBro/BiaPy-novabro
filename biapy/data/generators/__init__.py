@@ -7,6 +7,7 @@ It supports 2D and 3D data, chunked loading, distributed training, and advanced
 augmentation pipelines.
 """
 import os
+import cv2
 import torch
 from typing import List, Dict, Any, Tuple, Optional
 from torch.utils.data import (
@@ -20,6 +21,7 @@ from tqdm import tqdm
 from yacs.config import CfgNode as CN
 
 from biapy.data.pre_processing import calculate_volume_prob_map
+from biapy.data.patch_sampling import ForegroundOversamplingBatchSampler, compute_class_locations
 from biapy.data.generators.pair_data_2D_generator import Pair2DImageDataGenerator
 from biapy.data.generators.pair_data_3D_generator import Pair3DImageDataGenerator
 from biapy.data.generators.membrane_repair_data_generator import (
@@ -35,15 +37,34 @@ from biapy.data.generators.chunked_workflow_process_generator import chunked_wor
 from biapy.data.pre_processing import preprocess_data
 from biapy.data.pre_processing import channel_physical_offsets
 from biapy.data.data_manipulation import save_tif
+from biapy.data.data_3D_manipulation import order_dimensions
+from biapy.data.ome_zarr import image_info
 from biapy.data.dataset import BiaPyDataset
 from biapy.utils.misc import get_rank, get_world_size, is_dist_avail_and_initialized, os_walk_clean, is_main_process
 from biapy.models.bmz_utils import extract_BMZ_sample_and_cover
 
 
+def worker_init_fn(worker_id: int):
+    """
+    Ensure DataLoader workers don't each spawn many threads.
+
+    Defined at module level (not inside the functions that create the DataLoaders) so it can be pickled:
+    on Windows (and macOS) workers are started with "spawn", which pickles ``worker_init_fn``, and local
+    functions cannot be pickled ("Can't pickle local object ... worker_init_fn").
+
+    OpenCV is also made single-threaded: on Linux workers are forked, and OpenCV's thread pool does not
+    survive the fork if the main process already used it, so a call that OpenCV parallelizes in a worker
+    (e.g. the ``cv2.remap`` of the elastic augmentation with patches of 512x512) waits forever for threads
+    that don't exist and the training hangs.
+    """
+    torch.set_num_threads(1)
+    cv2.setNumThreads(0)
+
+
 def _membrane_repair_generator_kwargs(cfg: CN) -> Dict[str, Any]:
     """
     Build the kwargs specific to ``Membrane2D/3DRepairDataGenerator`` from
-    ``PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR``. Shared by the train and val dict construction below.
+    ``PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR``. Shared by the train and val dict construction below.
 
     Parameters
     ----------
@@ -55,9 +76,7 @@ def _membrane_repair_generator_kwargs(cfg: CN) -> Dict[str, Any]:
     kwargs : dict
         Keyword arguments to merge into the generator constructor dict.
     """
-    mr = cfg.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR
-    data_channels = list(mr.DATA_CHANNELS)
-    extra_opts = dict(mr.DATA_CHANNELS_EXTRA_OPTS[0])
+    mr = cfg.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR
 
     def _aug_cfg(block, *range_keys, scalar_keys=()):
         d = {"enable": block.ENABLE, "prob": block.PROB}
@@ -68,26 +87,68 @@ def _membrane_repair_generator_kwargs(cfg: CN) -> Dict[str, Any]:
         return d
 
     return {
-        "instance_problem": True,
-        "data_channels": data_channels,
-        "channel_extra_opts": extra_opts,
-        "instance_channel": (
-            channel_physical_offsets(data_channels, extra_opts)["I"] if "I" in data_channels else None
-        ),
         "source_channels": list(mr.SOURCE_CHANNELS),
         "derived_channels": list(mr.DERIVED_CHANNELS),
         "derived_channels_extra_opts": dict(mr.DERIVED_CHANNELS_EXTRA_OPTS[0]),
         "slice_dropout_aug": _aug_cfg(mr.SLICE_DROPOUT_AUG),
-        "gap_aug": _aug_cfg(mr.GAP_AUG, "length_range", "thickness_range", "n_lines"),
-        "bridge_aug": _aug_cfg(mr.BRIDGE_AUG, "length_range", "thickness_range", "n_lines"),
+        "gap_aug": _aug_cfg(
+            mr.GAP_AUG, "length_range", "thickness_range", "n_lines", "raw_strength_range", scalar_keys=("raw_prob",)
+        ),
+        "bridge_aug": _aug_cfg(
+            mr.BRIDGE_AUG, "length_range", "thickness_range", "n_lines", "raw_strength_range", scalar_keys=("raw_prob",)
+        ),
         "artifact_aug": _aug_cfg(
             mr.ARTIFACT_AUG, "band_thickness_range", "blob_size_range", "blob_n_range",
             scalar_keys=("band_prob",),
         ),
         "skeleton_perturb_aug": _aug_cfg(mr.SKELETON_PERTURB_AUG, "radius_range"),
+        "internal_membrane_aug": _aug_cfg(
+            mr.INTERNAL_MEMBRANE_AUG, "n_range", "thresholds", "radius_range", "z_range", "thickness_range",
+            "keep_range", scalar_keys=("gap", "darker"),
+        ),
+        "ridge_membrane_aug": _aug_cfg(
+            mr.RIDGE_MEMBRANE_AUG, "n_range", "box_z_range", "box_xy_range", "threshold_range", "z_range",
+            "thickness_range",
+            scalar_keys=("z_sigma", "min_area"),
+        ),
+        "membrane_dust_aug": _aug_cfg(
+            mr.MEMBRANE_DUST_AUG, "n_regions", "radius_range", "density_range", "decay_range", "cloud_sigma_range",
+            "speck_sigma_range", "z_radius_range", "noise_z_sigma_range", "raw_strength_range",
+            scalar_keys=("speck_density", "ring_density", "raw_prob"),
+        ),
+        "ignore_value": cfg.LOSS.IGNORE_INDEX if cfg.LOSS.IGNORE_INDEX != -1 else None,
         # Per-channel warp interpolation: nearest-neighbour for binary channels, linear for "raw".
         "img_type": ["image" if ch == "raw" else "mask" for ch in mr.SOURCE_CHANNELS],
     }
+
+
+def data_resolution(cfg: CN, resolution: Tuple, dataset: BiaPyDataset) -> Tuple:
+    """
+    Resolution of the data: the voxel size of its OME-Zarr images (relative to the x one) or, if it has none or
+    'DATA.OME_ZARR.IGNORE_METADATA' is set, the one given (``DATA.*.RESOLUTION``).
+
+    Parameters
+    ----------
+    cfg : CN
+        BiaPy configuration node.
+
+    resolution : tuple of float
+        Resolution set in the configuration.
+
+    dataset : BiaPyDataset
+        Data.
+
+    Returns
+    -------
+    resolution : tuple of float
+        Resolution, in ``(y, x)`` or ``(z, y, x)`` order.
+    """
+    if not cfg.DATA.OME_ZARR.IGNORE_METADATA:
+        for dataset_file in dataset.dataset_info:
+            info = image_info(dataset_file.path)
+            if info is not None:
+                return info.resolution("ZYX" if cfg.PROBLEM.NDIM == "3D" else "YX")
+    return resolution
 
 
 def create_train_val_augmentors(
@@ -151,7 +212,8 @@ def create_train_val_augmentors(
     """
     # Calculate the probability map per image
     prob_map = None
-    if cfg.DATA.TRAIN.PROBABILITY_MAP and cfg.DATA.TRAIN.EXTRACT_RANDOM_PATCH:
+    random_patches = cfg.DATA.TRAIN.PATCH_SAMPLING != "tiles"
+    if cfg.DATA.TRAIN.PROBABILITY_MAP and cfg.DATA.TRAIN.PATCH_SAMPLING == "random":
         # Co-locate the cache next to the GT data it was derived from, following the same
         # "<GT dir>_<suffix>" naming convention as DATA.TRAIN.INSTANCE_CHANNELS_MASK_DIR and
         # DATA.TRAIN.DETECTION_MASK_DIR. DATA.TRAIN.GT_PATH already points to the workflow's
@@ -173,7 +235,29 @@ def create_train_val_augmentors(
                 save_dir=prob_map_dir,
             )
 
-    membrane_repair = cfg.PROBLEM.TYPE == "IMAGE_TO_IMAGE" and cfg.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ENABLE
+    # Foreground oversampling: where the voxels of each class are, found once per image (and stored in the job folder)
+    train_class_locations, val_class_locations, foreground_oversampling = None, None, None
+    if cfg.DATA.TRAIN.PATCH_SAMPLING == "foreground_oversampling":
+        fo = cfg.DATA.TRAIN.FOREGROUND_OVERSAMPLING
+        foreground_oversampling = {
+            "percent": fo.PERCENT,
+            "per_batch": fo.PER_BATCH,
+            "center_jitter": fo.CENTER_JITTER,
+            "balance_objects": fo.BALANCE_OBJECTS,
+        }
+        is_3d = cfg.PROBLEM.NDIM == "3D"
+        assert Y_train
+        train_class_locations = compute_class_locations(
+            Y_train, cfg.PROBLEM.TYPE, is_3d, os.path.join(cfg.PATHS.CLASS_LOCATIONS, "train"),
+            fo.MAX_LOCATIONS_PER_CLASS, cfg.SYSTEM.SEED,
+        )
+        if Y_val is not None and len(Y_val.sample_list) > 0:
+            val_class_locations = compute_class_locations(
+                Y_val, cfg.PROBLEM.TYPE, is_3d, os.path.join(cfg.PATHS.CLASS_LOCATIONS, "val"),
+                fo.MAX_LOCATIONS_PER_CLASS, cfg.SYSTEM.SEED,
+            )
+
+    membrane_repair = cfg.PROBLEM.TYPE == "INSTANCE_SEG" and cfg.PROBLEM.INSTANCE_SEG.MEMBRANE_REPAIR.ENABLE
     if cfg.PROBLEM.NDIM == "2D":
         if membrane_repair:
             f_name = Membrane2DRepairDataGenerator
@@ -295,6 +379,8 @@ def create_train_val_augmentors(
             zoom=cfg.AUGMENTOR.ZOOM,
             zoom_range=cfg.AUGMENTOR.ZOOM_RANGE,
             zoom_in_z=cfg.AUGMENTOR.ZOOM_IN_Z,
+            zoom_reference=cfg.AUGMENTOR.ZOOM_REFERENCE,
+            is_y_mask=cfg.PROBLEM.TYPE not in ("IMAGE_TO_IMAGE", "DENOISING", "SUPER_RESOLUTION", "SELF_SUPERVISED"),
             shift=cfg.AUGMENTOR.SHIFT,
             affine_mode=cfg.AUGMENTOR.AFFINE_MODE,
             shift_range=cfg.AUGMENTOR.SHIFT_RANGE,
@@ -359,12 +445,11 @@ def create_train_val_augmentors(
             salt_pep_amount=cfg.AUGMENTOR.SALT_AND_PEPPER_AMOUNT,
             salt_pep_proportion=cfg.AUGMENTOR.SALT_AND_PEPPER_PROP,
             shape=cfg.DATA.PATCH_SIZE,
-            resolution=cfg.DATA.TRAIN.RESOLUTION,
-            resolution_norm_target=(
-                cfg.DATA.RESOLUTION_NORM.TARGET_RESOLUTION if cfg.DATA.RESOLUTION_NORM.ENABLE else None
-            ),
-            random_crops_in_DA=cfg.DATA.TRAIN.EXTRACT_RANDOM_PATCH,
+            resolution=data_resolution(cfg, cfg.DATA.TRAIN.RESOLUTION, X_train),
+            random_crops_in_DA=random_patches,
             prob_map=prob_map,
+            class_locations=train_class_locations,
+            foreground_oversampling=foreground_oversampling,
             n_classes=cfg.DATA.N_CLASSES,
             ignore_index=cfg.LOSS.IGNORE_INDEX,
             extra_data_factor=cfg.DATA.TRAIN.REPLICATE,
@@ -397,10 +482,6 @@ def create_train_val_augmentors(
                 # on DatasetFile.diameter; the generator computes the per-sample rescale factor
                 # DIAM_MEAN / diameter itself.
                 dic["cellpose_diam_mean"] = float(cfg.PROBLEM.INSTANCE_SEG.CELLPOSE.DIAM_MEAN)
-                # Cellpose-style random scale jitter applied on top of the rescale during training.
-                dic["cellpose_scale_range"] = float(cfg.PROBLEM.INSTANCE_SEG.CELLPOSE.SCALE_RANGE)
-        elif membrane_repair:
-            dic.update(_membrane_repair_generator_kwargs(cfg))
         elif cfg.PROBLEM.TYPE == "DENOISING" and cfg.MODEL.ARCHITECTURE != 'nafnet':
             dic["n2v"] = True
             dic["n2v_perc_pix"] = cfg.PROBLEM.DENOISING.N2V_PERC_PIX
@@ -410,6 +491,11 @@ def create_train_val_augmentors(
                 np.array([[0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]]) if cfg.PROBLEM.DENOISING.N2V_STRUCTMASK else None
             )
             dic["n2v_load_gt"] = cfg.PROBLEM.DENOISING.LOAD_GT_DATA
+        if membrane_repair:
+            dic.update(_membrane_repair_generator_kwargs(cfg))
+        if cfg.PROBLEM.TYPE == "IMAGE_TO_IMAGE" and cfg.PROBLEM.IMAGE_TO_IMAGE.BALANCE_GROUPS.ENABLE:
+            dic["balance_group_regex"] = cfg.PROBLEM.IMAGE_TO_IMAGE.BALANCE_GROUPS.REGEX
+            dic["balance_alpha"] = cfg.PROBLEM.IMAGE_TO_IMAGE.BALANCE_GROUPS.ALPHA
 
     print("Initializing train data generator . . .")
     train_generator = f_name(**dic)  # type: ignore
@@ -435,17 +521,17 @@ def create_train_val_augmentors(
             Y=Y_val,
             da=False,
             shape=cfg.DATA.PATCH_SIZE,
-            random_crops_in_DA=cfg.DATA.TRAIN.EXTRACT_RANDOM_PATCH,
+            random_crops_in_DA=random_patches,
+            class_locations=val_class_locations,
+            foreground_oversampling=foreground_oversampling,
             val=True,
             n_classes=cfg.DATA.N_CLASSES,
             ignore_index=cfg.LOSS.IGNORE_INDEX,
             seed=cfg.SYSTEM.SEED,
             norm_module=norm_module,
-            resolution=cfg.DATA.VAL.RESOLUTION,
-            resolution_norm_target=(
-                cfg.DATA.RESOLUTION_NORM.TARGET_RESOLUTION if cfg.DATA.RESOLUTION_NORM.ENABLE else None
-            ),
+            resolution=data_resolution(cfg, cfg.DATA.VAL.RESOLUTION, X_val),
             random_crop_scale=cfg.PROBLEM.SUPER_RESOLUTION.UPSCALING,
+            is_y_mask=cfg.PROBLEM.TYPE not in ("IMAGE_TO_IMAGE", "DENOISING", "SUPER_RESOLUTION", "SELF_SUPERVISED"),
             preprocess_f=preprocess_data if cfg.DATA.PREPROCESS.VAL else None,
             preprocess_cfg=cfg.DATA.PREPROCESS if cfg.DATA.PREPROCESS.VAL else None,
         )
@@ -466,13 +552,18 @@ def create_train_val_augmentors(
                 # does on train and test, so val is scored at the scale the net trains at. Augmentation
                 # stays off (da=False); only this rescale is applied.
                 dic["cellpose_diam_mean"] = float(cfg.PROBLEM.INSTANCE_SEG.CELLPOSE.DIAM_MEAN)
-        elif membrane_repair:
-            dic.update(_membrane_repair_generator_kwargs(cfg))
         elif cfg.PROBLEM.TYPE == "DENOISING" and cfg.MODEL.ARCHITECTURE != 'nafnet':
             dic["n2v"] = True
             dic["n2v_perc_pix"] = cfg.PROBLEM.DENOISING.N2V_PERC_PIX
             dic["n2v_manipulator"] = cfg.PROBLEM.DENOISING.N2V_MANIPULATOR
             dic["n2v_neighborhood_radius"] = cfg.PROBLEM.DENOISING.N2V_NEIGHBORHOOD_RADIUS
+            # As in training: the generator's defaults are structN2V on and the input's values as targets
+            dic["n2v_structMask"] = (
+                np.array([[0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]]) if cfg.PROBLEM.DENOISING.N2V_STRUCTMASK else None
+            )
+            dic["n2v_load_gt"] = cfg.PROBLEM.DENOISING.LOAD_GT_DATA
+        if membrane_repair:
+            dic.update(_membrane_repair_generator_kwargs(cfg))
 
         val_generator = f_name(**dic)  # type: ignore
 
@@ -504,10 +595,6 @@ def create_train_val_augmentors(
     # Don't spawn more workers than samples (helps tiny datasets / edge cases)
     num_workers = min(num_workers, training_samples) if training_samples > 0 else 0
 
-    # Ensure DataLoader workers don't each spawn many threads
-    def worker_init_fn(worker_id):
-        torch.set_num_threads(1)
-
     # Set num_workers
     if is_dist_avail_and_initialized() and cfg.SYSTEM.NUM_GPUS >= 1:
         sampler_train = DistributedSampler(
@@ -524,19 +611,35 @@ def create_train_val_augmentors(
     num_training_steps_per_epoch = training_samples // total_batch_size
     print(f"Train/val generators with {num_workers} workers")
     print("Effective batch size: %d" % total_batch_size)
-    print("Sampler_train = %s" % str(sampler_train))
-    train_dataset = DataLoader(
-        train_generator,
-        shuffle=DataLoader_shuffle,
-        sampler=sampler_train,
-        batch_size=cfg.TRAIN.BATCH_SIZE,
+    loader_kwargs = dict(
         num_workers=num_workers,
         pin_memory=(cfg.SYSTEM.PIN_MEM and cfg.SYSTEM.NUM_GPUS > 0),
-        drop_last=False,
         worker_init_fn=worker_init_fn,
         persistent_workers=(num_workers > 0),
         prefetch_factor=2 if num_workers > 0 else None,
     )
+    if foreground_oversampling is not None and foreground_oversampling["per_batch"]:
+        # The batches decide which of their samples are centred on the foreground (it depends on their position)
+        batch_sampler = ForegroundOversamplingBatchSampler(
+            training_samples,
+            cfg.TRAIN.BATCH_SIZE,
+            foreground_oversampling["percent"],
+            num_replicas=get_world_size(),
+            rank=get_rank(),
+            seed=cfg.SYSTEM.SEED,
+        )
+        print("Sampler_train = %s" % str(batch_sampler))
+        train_dataset = DataLoader(train_generator, batch_sampler=batch_sampler, **loader_kwargs)
+    else:
+        print("Sampler_train = %s" % str(sampler_train))
+        train_dataset = DataLoader(
+            train_generator,
+            shuffle=DataLoader_shuffle,
+            sampler=sampler_train,
+            batch_size=cfg.TRAIN.BATCH_SIZE,
+            drop_last=False,
+            **loader_kwargs,
+        )
 
     # Save a sample to export the model to BMZ
     bmz_input_sample = None
@@ -603,6 +706,7 @@ def create_test_generator(
     X_test: Any,
     Y_test: Any,
     norm_module: Dict,
+    complete_shape_mode: str = "reflect",
 ) -> Tuple[test_pair_data_generator | test_single_data_generator, NDArray, NDArray, NDArray]:
     """
     Create test data generator.
@@ -621,6 +725,9 @@ def create_test_generator(
 
     norm_module : Dict
         Normalization module that defines the normalization steps to apply.
+
+    complete_shape_mode : str, optional
+        How images smaller than the patch are padded: "reflect" or "zeros".
 
     Returns
     -------
@@ -655,6 +762,7 @@ def create_test_generator(
         preprocess_data=preprocess_data if cfg.DATA.PREPROCESS.TEST else None,
         preprocess_cfg=cfg.DATA.PREPROCESS if cfg.DATA.PREPROCESS.TEST else None,
         reflect_to_complete_shape=cfg.DATA.REFLECT_TO_COMPLETE_SHAPE,
+        complete_shape_mode=complete_shape_mode,
         data_shape=cfg.DATA.PATCH_SIZE,
     )
 
@@ -676,40 +784,48 @@ def create_test_generator(
         gen_name = test_pair_data_generator
         dic["Y"] = Y_test
         dic["test_by_chunks"] = cfg.TEST.BY_CHUNKS.ENABLE
-        _membrane_repair = cfg.PROBLEM.TYPE == "IMAGE_TO_IMAGE" and cfg.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR.ENABLE
-        dic["instance_problem"] = cfg.PROBLEM.TYPE == "INSTANCE_SEG" or _membrane_repair
+        dic["img_axes"] = cfg.DATA.TEST.INPUT_IMG_AXES_ORDER
+        dic["mask_axes"] = cfg.DATA.TEST.INPUT_MASK_AXES_ORDER
+        dic["use_ome_metadata"] = not cfg.DATA.OME_ZARR.IGNORE_METADATA
+        dic["resolution"] = cfg.DATA.TEST.RESOLUTION
+        dic["instance_problem"] = cfg.PROBLEM.TYPE == "INSTANCE_SEG"
         # 'I' is in the test GT too and must be dropped before the GT is used for the metrics.
         if cfg.PROBLEM.TYPE == "INSTANCE_SEG":
             _test_channels = list(cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS)
-            dic["instance_channel"] = (
-                channel_physical_offsets(_test_channels, cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS[0])["I"]
-                if "I" in _test_channels else None
-            )
-        elif _membrane_repair:
-            _mr = cfg.PROBLEM.IMAGE_TO_IMAGE.MEMBRANE_REPAIR
-            _test_channels = list(_mr.DATA_CHANNELS)
-            _extra_opts = dict(_mr.DATA_CHANNELS_EXTRA_OPTS[0])
+            _extra_opts = dict(cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS[0])
             dic["instance_channel"] = (
                 channel_physical_offsets(_test_channels, _extra_opts)["I"] if "I" in _test_channels else None
             )
+            # Channel names + opts so the test generator can build the target channel stack in memory
+            # from the raw instance labels, exactly like the train/val generator does (never cached to
+            # disk). Skipped for the 'synapses' type, which stays on the offline-cache path.
+            if cfg.PROBLEM.INSTANCE_SEG.TYPE != "synapses":
+                dic["data_channels"] = _test_channels
+                dic["channel_extra_opts"] = _extra_opts
         dic["ignore_index"] = cfg.LOSS.IGNORE_INDEX
         dic["n_classes"] = cfg.DATA.N_CLASSES
+        # Y is a continuous regression target in these workflows, not a categorical mask -- resizing
+        # it should use the same interpolation as X, not nearest-neighbor.
+        dic["is_y_mask"] = cfg.PROBLEM.TYPE not in ("IMAGE_TO_IMAGE", "DENOISING", "SUPER_RESOLUTION", "SELF_SUPERVISED")
+        # Don't resize the test GT.
+        dic["keep_native_y"] = cfg.PROBLEM.TYPE in ("IMAGE_TO_IMAGE", "DENOISING", "SUPER_RESOLUTION", "SELF_SUPERVISED")
     
     test_generator = gen_name(**dic)
 
     # Save a sample to export the model to BMZ
     bmz_input_sample = None
+    sample_extra_info = {}
     if gen_name == test_single_data_generator:
         bmz_input_sample, _ , _, _, _ = test_generator.load_sample(0, first_load=True) # type: ignore
         mask_sample = None
     else:
-        bmz_input_sample, mask_sample, _, _, _, _ = test_generator.load_sample(0, first_load=True) # type: ignore
+        bmz_input_sample, mask_sample, _, _, sample_extra_info, _ = test_generator.load_sample(0, first_load=True) # type: ignore
     bmz_input_sample, cover_raw, cover_gt = extract_BMZ_sample_and_cover(
         img=bmz_input_sample[0] if (isinstance(bmz_input_sample, np.ndarray) and not cfg.TEST.BY_CHUNKS.ENABLE) else bmz_input_sample,
         img_gt=mask_sample[0] if (isinstance(mask_sample, np.ndarray) and not cfg.TEST.BY_CHUNKS.ENABLE) else mask_sample,
         patch_size=cfg.DATA.PATCH_SIZE,
         is_3d=cfg.PROBLEM.NDIM == "3D",
-        input_axis_order=cfg.DATA.TEST.INPUT_IMG_AXES_ORDER,
+        input_axis_order=sample_extra_info.get("X_axes", cfg.DATA.TEST.INPUT_IMG_AXES_ORDER),
     ) 
 
     # Ensure dimensions
@@ -794,11 +910,22 @@ def create_chunked_test_generator(
     test_dataset : DataLoader
         PyTorch DataLoader wrapping the chunked test data generator.
     """
+    # Axes of the image and its mask: from their metadata if they are OME-Zarr images (see test_pair_data_generator)
+    input_axes = current_sample.get("X_axes", cfg.DATA.TEST.INPUT_IMG_AXES_ORDER)
+    zoom_factor = None
+    if cfg.DATA.PREPROCESS.ZOOM.ENABLE:
+        # ZOOM_FACTOR gives a value per axis of DATA.TEST.INPUT_IMG_AXES_ORDER: take them by axis name
+        zoom_factor = order_dimensions(
+            tuple(cfg.DATA.PREPROCESS.ZOOM.ZOOM_FACTOR),
+            input_order=cfg.DATA.TEST.INPUT_IMG_AXES_ORDER,
+            output_order=input_axes,
+            default_value=1,
+        )
     chunked_generator = chunked_test_pair_data_generator(
         sample_to_process=current_sample,
         norm_module=norm_module,
-        input_axes=cfg.DATA.TEST.INPUT_IMG_AXES_ORDER,
-        mask_input_axes=cfg.DATA.TEST.INPUT_MASK_AXES_ORDER,
+        input_axes=input_axes,
+        mask_input_axes=current_sample.get("Y_axes", cfg.DATA.TEST.INPUT_MASK_AXES_ORDER),
         crop_shape=cfg.DATA.PATCH_SIZE,
         padding=cfg.DATA.TEST.PADDING,
         out_dir=out_dir,
@@ -811,7 +938,9 @@ def create_chunked_test_generator(
         roi_mask_path=cfg.DATA.TEST.ROI_MASK.PATH if cfg.DATA.TEST.ROI_MASK.ENABLE else "",
         roi_mask_axes_order=cfg.DATA.TEST.ROI_MASK.AXES_ORDER,
         patches_per_tile=cfg.TEST.BY_CHUNKS.WORKFLOW_PROCESS.PATCHES_PER_TILE,
-        zoom_factor=cfg.DATA.PREPROCESS.ZOOM.ZOOM_FACTOR if cfg.DATA.PREPROCESS.ZOOM.ENABLE else None,
+        zoom_factor=zoom_factor,
+        source=current_sample.get("X_ome"),
+        ome_version=cfg.DATA.OME_ZARR.VERSION,
     )
 
     # ---- Choose num_workers for this DataLoader ----
@@ -826,10 +955,6 @@ def create_chunked_test_generator(
     # Each worker holds the prediction of the tile it is filling, so cap them by the tiles to process
     n_tiles = len(chunked_generator.tile_ids)
     num_workers = min(num_workers, n_tiles) if n_tiles > 0 else 0
-
-    # Ensure DataLoader workers don't each spawn many threads
-    def worker_init_fn(worker_id):
-        torch.set_num_threads(1)
 
     if is_main_process():
         print(f"Chunked test generator with {num_workers} workers")
@@ -909,14 +1034,10 @@ def create_chunked_workflow_process_generator(
     test_dataset : DataLoader
         PyTorch DataLoader wrapping the chunked test data generator.
     """
-    if "C" not in cfg.DATA.TEST.INPUT_IMG_AXES_ORDER:
-        out_data_order = cfg.DATA.TEST.INPUT_IMG_AXES_ORDER + "C"
-    else:
-        out_data_order = cfg.DATA.TEST.INPUT_IMG_AXES_ORDER
-
     chunked_generator = chunked_workflow_process_generator(
         model_predictions=model_predictions,
-        input_axes=out_data_order,
+        # Axes of predictions written by older BiaPy versions (not OME-Zarr), which kept the input order
+        input_axes=cfg.DATA.TEST.INPUT_IMG_AXES_ORDER + ("C" if "C" not in cfg.DATA.TEST.INPUT_IMG_AXES_ORDER else ""),
         crop_shape=cfg.DATA.PATCH_SIZE,
         out_dir=out_dir,
         dtype_str=dtype_str,
@@ -924,6 +1045,7 @@ def create_chunked_workflow_process_generator(
         z_end=cfg.TEST.BY_CHUNKS.Z_END,
         roi_mask_path=cfg.DATA.TEST.ROI_MASK.PATH if cfg.DATA.TEST.ROI_MASK.ENABLE else "",
         roi_mask_axes_order=cfg.DATA.TEST.ROI_MASK.AXES_ORDER,
+        ome_version=cfg.DATA.OME_ZARR.VERSION,
     )
 
     # ---- Choose num_workers for this DataLoader ----
@@ -945,10 +1067,6 @@ def create_chunked_workflow_process_generator(
     except TypeError:
         # length unknown -> keep computed num_workers
         pass
-
-    # Ensure DataLoader workers don't each spawn many threads
-    def worker_init_fn(worker_id):
-        torch.set_num_threads(1)
 
     print(f"Chunked test generator with {num_workers} workers")
 

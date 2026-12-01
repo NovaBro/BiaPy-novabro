@@ -42,8 +42,10 @@ from biapy.data.post_processing.polygon_nms import stardist_instances_from_predi
 from biapy.data.post_processing.gradient_tracking import cellpose_flows_to_instances, omnipose_flows_to_instances
 from biapy.data.pre_processing import (
     affinity_channel_names,
+    instance_channel_names,
     affinity_offsets_from_opts,
     create_instance_channels,
+    labels_into_channels,
     set_embedseg_grid_size,
 )
 from biapy.utils.matching import build_tp_fp_fn_report, matching, wrapper_matching_dataset_lazy
@@ -55,7 +57,7 @@ from biapy.engine.metrics import (
     ContrastCELoss,
     SpatialEmbLoss,
 )
-import zarr
+from biapy.data.ome_zarr import open_array, resolve_axes, ngff_axes_order
 from biapy.engine.base_workflow import Base_Workflow
 from biapy.utils.util import PhaseProgress
 from biapy.engine.workflow_utils.cellpose import CellposeTestPhaseMixin
@@ -68,8 +70,8 @@ from biapy.utils.misc import (
     os_walk_clean,
     get_rank,
     get_world_size,
-    crop_border_numpy,
     crop_border_tensor,
+    blackout_border_numpy,
 )
 from biapy.data.data_manipulation import read_img_as_ndarray, save_tif
 from biapy.data.data_3D_manipulation import (
@@ -193,7 +195,12 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
         self.cfg.freeze()
 
         # Workflow specific training variables
-        self.mask_path = cfg.DATA.TRAIN.GT_PATH
+        # GT_PATH is unused (co-located Zarr/H5 GT); walk PATH instead. Not for "synapses", which
+        # still repoints GT_PATH at its own cached channel dir in prepare_instance_data().
+        if cfg.PROBLEM.INSTANCE_SEG.TYPE != "synapses" and cfg.DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA:
+            self.mask_path = cfg.DATA.TRAIN.PATH
+        else:
+            self.mask_path = cfg.DATA.TRAIN.GT_PATH
         self.is_y_mask = True
         self.load_Y_val = True
 
@@ -274,191 +281,69 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
             self.separated_class_channel = True
             self.head_activations = ["ce_sigmoid", "ce_sigmoid", "ce_softmax", "ce_softmax", "ce_softmax"]
         """
-        dst = self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS[0]
-        if self.cfg.PROBLEM.INSTANCE_SEG.CHANNELS_PER_HEAD_INFO != []:
-            set_model_output_channels = False
-            # CHANNELS_PER_HEAD_INFO groups the DATA_CHANNELS (logical channels) into output heads: each entry
-            # is the number of DATA_CHANNELS assigned to a head, so it sums to the number of DATA_CHANNELS (see
-            # check_configuration). A single DATA_CHANNEL may expand into several physical output channels
-            # (e.g. "Db" discretized into 11 bins, "A" into its affinities, "R" into its rays, "E_*" into its
-            # dimensions), so the physical output-channel count per head (model_output_channels) is computed
-            # here by expanding each DATA_CHANNEL into its sub-channels and accumulating them onto its head.
-            channels_per_head = list(self.cfg.PROBLEM.INSTANCE_SEG.CHANNELS_PER_HEAD_INFO)
-            self.model_output_channels = [0] * len(channels_per_head)
-            self.model_output_channel_info = [""] * len(channels_per_head)
-
-            if any(c <= 0 for c in channels_per_head):
+        inst = self.cfg.PROBLEM.INSTANCE_SEG
+        dst = inst.DATA_CHANNELS_EXTRA_OPTS[0]
+        outputs = instance_channel_names(inst.DATA_CHANNELS, dst, self.dims)
+        # CHANNELS_PER_HEAD_INFO: output channels of each head, filled in order with whole DATA_CHANNELS
+        channels_per_head = list(inst.CHANNELS_PER_HEAD_INFO) or [len(outputs)]
+        if any(c <= 0 for c in channels_per_head):
+            raise ValueError(
+                f"'PROBLEM.INSTANCE_SEG.CHANNELS_PER_HEAD_INFO' has a non-positive entry "
+                f"({channels_per_head}); every head must output at least one channel."
+            )
+        head_ends = np.cumsum(channels_per_head)
+        self.model_output_channels = [0] * len(channels_per_head)
+        self.model_output_channel_info = [[] for _ in channels_per_head]
+        for channel in dict.fromkeys(c for c, _ in outputs):
+            names = [n for c, n in outputs if c == channel]
+            start = sum(self.model_output_channels)
+            if start >= head_ends[-1]:
                 raise ValueError(
-                    f"'PROBLEM.INSTANCE_SEG.CHANNELS_PER_HEAD_INFO' has a non-positive entry "
-                    f"({channels_per_head}); every head must output at least one channel."
+                    f"Output-channel index {start} (while mapping '{channel}') exceeds the total output channels "
+                    f"declared in CHANNELS_PER_HEAD_INFO ({head_ends[-1]}). Make sure CHANNELS_PER_HEAD_INFO sums to "
+                    f"the number of output channels (a DATA_CHANNEL may expand into several, e.g. E_offset/E_sigma -> "
+                    f"{self.dims} each, E_seediness -> 1, 'R' -> nrays, discretized 'Db' -> 11)."
                 )
+            h = int(np.searchsorted(head_ends, start, side="right"))
+            self.model_output_channels[h] += len(names)
+            self.model_output_channel_info[h] += names
+        if any(c == 0 for c in self.model_output_channels):
+            raise ValueError(
+                f"CHANNELS_PER_HEAD_INFO={channels_per_head} produced an empty output head: the output channels "
+                f"routed per head are {self.model_output_channels} for DATA_CHANNELS={list(inst.DATA_CHANNELS)}. Each "
+                f"entry of CHANNELS_PER_HEAD_INFO must equal the number of output channels of the DATA_CHANNELS "
+                f"assigned to that head (E_offset/E_sigma -> {self.dims} each, E_seediness -> 1, 'R' -> nrays, "
+                f"discretized 'Db' -> 11). For a standard EmbedSeg setup use CHANNELS_PER_HEAD_INFO=[{2 * self.dims}, 1]."
+            )
+        self.model_output_channel_info = ["+".join(names) for names in self.model_output_channel_info]
 
-            # Cumulative PHYSICAL output-channel boundaries. CHANNELS_PER_HEAD_INFO counts the physical
-            # output channels assigned to each head (e.g. StarDist [1, 32] = 1 prob + 32 rays; EmbedSeg
-            # [4, 1] = 2 offsets + 2 sigmas in the first head, 1 seediness in the second). We therefore
-            # route each DATA_CHANNEL by the running count of physical channels already emitted, NOT by
-            # the logical DATA_CHANNEL index -- the latter mis-routes any channel that follows an
-            # expanding channel (E_*, R, discretized Db, A) within the same head, which would leave a
-            # later head empty and crash the model build with a "weight of size [0, ...]" conv error.
-            head_boundaries = []
-            cumulative = 0
-            for h in channels_per_head:
-                cumulative += h
-                head_boundaries.append(cumulative)
-
-            def _head_for(physical_ch, channel_label):
-                h = next((k for k, b in enumerate(head_boundaries) if physical_ch < b), None)
-                if h is None:
-                    total = head_boundaries[-1] if head_boundaries else 0
-                    raise ValueError(
-                        f"Output-channel index {physical_ch} (while mapping '{channel_label}') exceeds the "
-                        f"total output channels declared in CHANNELS_PER_HEAD_INFO ({total}). Make sure "
-                        f"CHANNELS_PER_HEAD_INFO sums to the number of physical output channels (a DATA_CHANNEL "
-                        f"may expand into several, e.g. E_offset/E_sigma -> {self.dims} each, E_seediness -> 1, "
-                        f"'R' -> nrays, discretized 'Db' -> 11)."
-                    )
-                return h
-
-            for channel in self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
-                if channel in ["I", "We", "Sk"]:
-                    # Virtual/aux channels: "I" feeds regeneration and is dropped before the model;
-                    # "We" is a border weight map; "Sk" is the Skeleton Recall target. None are predicted.
-                    continue
-                # A DATA_CHANNEL maps to a single head; route it by where its first physical channel falls
-                # and check afterwards that all of its physical sub-channels landed in that one head.
-                head_start = sum(self.model_output_channels)
-                h = _head_for(head_start, channel)
-                if channel == "A":
-                    for name in affinity_channel_names(dst.get("A", {})):
-                        self.model_output_channel_info[h] += "+" + name
-                        self.model_output_channels[h] += 1
-                elif channel == "R":
-                    for j in range(dst.get("R", {}).get("nrays", 32 if self.dims == 2 else 96)):
-                        self.model_output_channel_info[h] += "+" + channel + "_{}".format(j)
-                        self.model_output_channels[h] += 1
-                elif channel in ["E_offset", "E_sigma"]:
-                    for j in range(self.dims):
-                        self.model_output_channel_info[h] += "+" + channel + "_{}".format(j)
-                        self.model_output_channels[h] += 1
-                elif channel == "Db":
-                    if dst.get(channel, {}).get("val_type", "norm") == "discretize":
-                        for j in range(11):  # Default 10 bins + background
-                            self.model_output_channel_info[h] += "+" + channel + "_bin{}".format(j)
-                            self.model_output_channels[h] += 1
-                    else:
-                        self.model_output_channel_info[h] += "+" + channel
-                        self.model_output_channels[h] += 1
-                else:
-                    self.model_output_channel_info[h] += "+" + channel
-                    self.model_output_channels[h] += 1
-
-            # A head that ends up with 0 channels means CHANNELS_PER_HEAD_INFO mis-routed the channels
-            # (e.g. an earlier head declared more channels than its DATA_CHANNELS actually produce, so a
-            # later channel was absorbed into it). Catch it here with a clear message instead of letting
-            # the model build fail deep inside a conv with a cryptic "weight of size [0, ...]" error.
-            if any(c == 0 for c in self.model_output_channels):
-                raise ValueError(
-                    f"CHANNELS_PER_HEAD_INFO={channels_per_head} produced an empty output head: the physical "
-                    f"output channels routed per head are {self.model_output_channels} for "
-                    f"DATA_CHANNELS={list(self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS)}. Each entry of "
-                    f"CHANNELS_PER_HEAD_INFO must equal the number of physical output channels of the "
-                    f"DATA_CHANNELS assigned to that head (E_offset/E_sigma -> {self.dims} each, "
-                    f"E_seediness -> 1, 'R' -> nrays, discretized 'Db' -> 11). For a standard EmbedSeg setup "
-                    f"use CHANNELS_PER_HEAD_INFO=[{2 * self.dims}, 1]."
+        for i, channel in enumerate(inst.DATA_CHANNELS):
+            if channel in ["I", "We", "Sk"]:
+                continue
+            opts = dst.get(channel, {})
+            regression = inst.DATA_CHANNELS_LOSSES[i] in ["mse", "l1", "mae"]
+            if channel in ["B", "F", "P", "C", "T", "M", "F_pre", "F_post", "F_cleft", "A"]:
+                act = "ce_sigmoid"
+            elif channel in ["Dc", "Dn", "Z", "V", "H"]:
+                act = "ce_sigmoid" if not regression or opts.get("act", "") == "sigmoid" else (
+                    "tanh" if opts.get("act", "") == "tanh" else "linear"
                 )
-        else:
-            self.model_output_channels = [0]
-            self.model_output_channel_info = [""]
-            set_model_output_channels = True
-        
-        for i, channel in enumerate(self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS):
-                if channel in ["B", "F", "P", "C", "T", "M", "F_pre", "F_post", "F_cleft"]:
-                    self.head_activations.append("ce_sigmoid")
-                    if set_model_output_channels:
-                        self.model_output_channels[0] += 1
-                        self.model_output_channel_info[0] += "+" + channel
-                elif channel in ["Dc", "Dn", "Z", "V", "H"]:
-                    act = dst.get(channel, {}).get("act", "")
-                    if self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES[i] not in ["mse", "l1", "mae"] or act == "sigmoid":
-                        self.head_activations.append("ce_sigmoid")
-                    elif act == "tanh":
-                        self.head_activations.append("tanh")
-                    else:
-                        self.head_activations.append("linear")
-                    if set_model_output_channels:
-                        self.model_output_channels[0] += 1
-                        self.model_output_channel_info[0] += "+" + channel
-                elif channel in ["Gv", "Gh", "Gz"]:
-                    self.head_activations.append("linear")
-                    if set_model_output_channels:
-                        self.model_output_channels[0] += 1
-                        self.model_output_channel_info[0] += "+" + channel
-                elif channel == "Db":
-                    val_type = dst.get(channel, {}).get("val_type", "norm")
-                    if val_type == "discretize":
-                        for i in range(11):  # Default 10 bins + background
-                            self.head_activations.append("ce_softmax")
-                            if set_model_output_channels:
-                                self.model_output_channels[0] += 1
-                                self.model_output_channel_info[0] += "+" + channel+"_bin{}".format(i)
-                    elif self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES[i] not in ["mse", "l1", "mae"] or dst.get(channel, {}).get("act", "") == "sigmoid":
-                        self.head_activations.append("ce_sigmoid")
-                        if set_model_output_channels:
-                            self.model_output_channels[0] += 1
-                            self.model_output_channel_info[0] += "+" + channel
-                    else:
-                        self.head_activations.append("linear")
-                        if set_model_output_channels:
-                            self.model_output_channels[0] += 1
-                            self.model_output_channel_info[0] += "+" + channel
-                elif channel == "D":
-                    self.head_activations.append(dst.get("D", {}).get("act", "tanh"))
-                    if set_model_output_channels:
-                        self.model_output_channels[0] += 1
-                        self.model_output_channel_info[0] += "+" + channel
-                elif channel == "A":
-                    for name in affinity_channel_names(dst.get("A", {})):
-                        if set_model_output_channels:
-                            self.model_output_channels[0] += 1
-                            self.model_output_channel_info[0] += "+" + name
-                        self.head_activations.append("ce_sigmoid")
-                elif channel == "R":
-                    for i in range(dst.get("R", {}).get("nrays", 32 if self.dims == 2 else 96)):
-                        self.head_activations.append("linear")
-                        if set_model_output_channels:
-                            self.model_output_channels[0] += 1
-                            self.model_output_channel_info[0] += "+" + channel+"_{}".format(i)
-                elif channel == "E_offset":
-                    for i in range(self.dims):
-                        self.head_activations.append("tanh")
-                        if set_model_output_channels:
-                            self.model_output_channels[0] += 1
-                            self.model_output_channel_info[0] += "+" + channel+"_{}".format(i)
-                elif channel == "E_sigma":
-                    for i in range(self.dims):
-                        self.head_activations.append("linear")
-                        if set_model_output_channels:
-                            self.model_output_channels[0] += 1
-                            self.model_output_channel_info[0] += "+" + channel+"_{}".format(i)
-                elif channel == "E_seediness":
-                    self.head_activations.append("sigmoid")
-                    if set_model_output_channels:
-                        self.model_output_channels[0] += 1
-                        self.model_output_channel_info[0] += "+" + channel
-                elif channel == "We":
-                    continue
-                elif channel == "Sk":
-                    # Auxiliary tubed-skeleton GT for Soft Skeleton Recall; not predicted.
-                    continue
-                elif channel == "I":
-                    # Virtual channel: the generator uses it to regenerate the flows from the augmented
-                    # labels and drops it before the batch reaches the model, so it is never predicted.
-                    continue
+            elif channel == "Db":
+                if opts.get("val_type", "norm") == "discretize":
+                    act = "ce_softmax"
                 else:
-                    raise ValueError("Unknown channel: {}".format(channel))
-
-        for i in range(len(self.model_output_channel_info)):
-            self.model_output_channel_info[i] = self.model_output_channel_info[i].lstrip("+")
+                    act = "ce_sigmoid" if not regression or opts.get("act", "") == "sigmoid" else "linear"
+            elif channel == "D":
+                act = opts.get("act", "tanh")
+            elif channel in ["Gv", "Gh", "Gz", "R", "E_sigma"]:
+                act = "linear"
+            elif channel == "E_offset":
+                act = "tanh"
+            elif channel == "E_seediness":
+                act = "sigmoid"
+            else:
+                raise ValueError("Unknown channel: {}".format(channel))
+            self.head_activations += [act] * sum(1 for c, _ in outputs if c == channel)
 
         # Multi-head: instances + classification
         self.gt_channels_expected = len(self.head_activations)
@@ -489,6 +374,27 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
             )
             self.stardist_grid = tuple(int(g) for g in cfg_grid)
 
+    def _train_pred_gt_channel_names(self, n_gt: int, n_pred: int) -> Optional[List[str]]:
+        """GT channel names as built by ``labels_into_channels`` ("I" is dropped by the generator), class last."""
+        dst = self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS[0]
+        names: List[str] = []
+        for channel in self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
+            if channel in ("I", "E_sigma", "E_seediness"):
+                continue
+            if channel == "R":
+                names += ["R_{}".format(j) for j in range(dst.get("R", {}).get("nrays", 32 if self.dims == 2 else 96))]
+            elif channel == "A":
+                names += affinity_channel_names(dst.get("A", {}))
+            elif channel == "E_offset":
+                names.append("instances")
+            else:
+                names.append(channel)
+        if self.separated_class_channel:
+            names.append("class")
+        if len(names) == n_gt:
+            return names
+        return super()._train_pred_gt_channel_names(n_gt, n_pred)
+
     def define_metrics(self):
         """
         Define the metrics to be used in the instance segmentation workflow.
@@ -513,22 +419,19 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
         self.loss : Function
             Loss function used during training and test.
         """
-        self.train_metrics = []
-        self.train_metric_names = []
-        self.train_metric_best = []
-        
+        # One entry per output channel. Binary channels ("IoU ...") are measured with the overlap metrics selected in
+        # TRAIN.METRICS/TEST.METRICS ('iou', 'dice', 'accuracy'), e.g. "IoU (F channel)" -> "Dice (F channel)", while
+        # the regression ones ("L1 ...") always use L1
+        channel_metric_names = []
         for channel in self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
             if channel in ["B", "F", "P", "C", "T", "A", "M"]:
                 m = "IoU ({} channel)".format(channel) if channel != "A" else "IoU ({} channels)".format(channel)
-                self.train_metric_names += [m]
-                self.train_metric_best += ["max"]
+                channel_metric_names += [m]
             elif channel in ["Db", "Dc", "Dn", "D", "Z", "V", "H", "R", "Gv", "Gh", "Gz"]:
                 m = "L1 ({} channel)".format(channel) if channel != "R" else "L1 ({} channels)".format(channel)
-                self.train_metric_names += [m]
-                self.train_metric_best += ["min"]
+                channel_metric_names += [m]
             elif channel == "E_offset":
-                self.train_metric_names += ["IoU"]
-                self.train_metric_best += ["max"]
+                channel_metric_names += ["IoU"]
             elif channel in ["E_sigma", "E_seediness"]:
                continue  # No metrics for these channels
             elif channel == "We":
@@ -540,21 +443,17 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
 
             # Extra channels for the synapse detection branch
             elif channel == "F_pre":
-                self.train_metric_names += ["IoU (pre-sites)"]
-                self.train_metric_best += ["max"]
+                channel_metric_names += ["IoU (pre-sites)"]
             elif channel == "F_post":
-                self.train_metric_names += ["IoU (post-sites)"]
-                self.train_metric_best += ["max"]
+                channel_metric_names += ["IoU (post-sites)"]
             elif channel == "F_cleft":
-                self.train_metric_names += ["IoU (clefts)"]
-                self.train_metric_best += ["max"]
+                channel_metric_names += ["IoU (clefts)"]
             else:
                 raise ValueError("Unknown channel: {}".format(channel))
         
         # Multi-head: instances + classification
         if self.cfg.PROBLEM.INSTANCE_SEG.TYPE == "regular" and self.separated_class_channel:
-            self.train_metric_names += ["IoU (classes)"]
-            self.train_metric_best += ["max"]
+            channel_metric_names += ["IoU (classes)"]
             # Used to calculate IoU with the classification results
             self.jaccard_index_matching = jaccard_index(
                 device=self.device, 
@@ -565,27 +464,31 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
         
         if "E_offset" in self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
             # No metric for the embedding representation during training as the IoU is calculated together with the loss
-            self.train_metrics.append("none") 
+            self.train_metrics = ["none"]
+            self.train_metric_names = channel_metric_names.copy()
         else:
-            self.train_metrics.append(
+            self.train_metrics = [
                 multiple_metrics(
                     num_classes=self.cfg.DATA.N_CLASSES,
-                    metric_names=self.train_metric_names,
+                    metric_names=channel_metric_names,
                     device=self.device,
                     out_channels=self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS,
                     channel_extra_opts = self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS[0],
                     model_source=self.cfg.MODEL.SOURCE,
                     ignore_index=self.cfg.LOSS.IGNORE_INDEX,
                     ndim=self.dims,
+                    seg_metrics=self.cfg.TRAIN.METRICS,
                 )
-            )
-    
-        self.test_metrics = []
-        self.test_metric_names = self.train_metric_names.copy()
+            ]
+            self.train_metric_names = self.train_metrics[0].output_names.copy()
+        self.train_metric_best = ["min" if x.startswith("L1") else "max" for x in self.train_metric_names]
+
+        test_channel_metric_names = channel_metric_names.copy()
 
         # Multi-head: instances + classification
         if self.separated_class_channel:
-            self.test_metric_names.append("IoU (classes)")
+            if "IoU (classes)" not in test_channel_metric_names:
+                test_channel_metric_names.append("IoU (classes)")
             # Used to calculate IoU with the classification results
             self.jaccard_index_matching = jaccard_index(
                 device=self.test_device, 
@@ -596,20 +499,23 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
 
         if "E_offset" in self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS:
             # No metric for the embedding representation during training as the IoU is calculated together with the loss
-            self.test_metrics.append("none")
+            self.test_metrics = ["none"]
+            self.test_metric_names = test_channel_metric_names
         else:
-            self.test_metrics.append(
+            self.test_metrics = [
                 multiple_metrics(
                     num_classes=self.cfg.DATA.N_CLASSES,
-                    metric_names=self.test_metric_names,
+                    metric_names=test_channel_metric_names,
                     device=self.test_device,
                     out_channels=self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS,
                     channel_extra_opts = self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS[0],
                     model_source=self.cfg.MODEL.SOURCE,
                     ndim=self.dims,
                     ignore_index=self.cfg.LOSS.IGNORE_INDEX,
+                    seg_metrics=self.cfg.TEST.METRICS,
                 )
-            )
+            ]
+            self.test_metric_names = self.test_metrics[0].output_names.copy()
         
         if self.cfg.PROBLEM.INSTANCE_SEG.TYPE == "synapses":
             self.test_extra_metrics = []
@@ -669,6 +575,18 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
             self.loss = instance_loss
 
         super().define_metrics()
+
+    def loss_description(self) -> str:
+        """The loss of each channel, e.g. "BCE (Db) + L1 (R)" (``PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES``)."""
+        channels = list(self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS)
+        if "E_offset" in channels:
+            return "EmbedSeg's spatial embedding loss"
+        channels = [c for c in channels if c not in ("We", "I", "Sk")]  # as instance_segmentation_loss
+        losses = list(self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_LOSSES)
+        if len(losses) != len(channels):
+            return super().loss_description()
+        return " + ".join("{} ({})".format(str(l).upper(), c) for c, l in zip(channels, losses)) + (
+            " + contrastive" if self.cfg.LOSS.CONTRAST.ENABLE else "")
 
     def metric_calculation(
         self,
@@ -867,7 +785,7 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
         elif self.cfg.PROBLEM.INSTANCE_SEG.INSTANCE_CREATION_PROCESS == "agglomeration":
             agg = self.cfg.PROBLEM.INSTANCE_SEG.AGGLOMERATION
             a_opts = self.cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS[0].get("A", {})
-            offsets = affinity_offsets_from_opts(a_opts, ndim=self.dims)
+            offsets = affinity_offsets_from_opts(a_opts, ndim=self.dims, resolution=self.resolution)
             pred_labels = watershed_and_agglomerate_affinities(
                 data=pred,
                 offsets=offsets,
@@ -1088,9 +1006,6 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
             )
             pred_labels = self._create_instance_labels(pred, save_dir=check_wa, verbose=self.cfg.TEST.VERBOSE)
 
-            if self.return_prediction:
-                self._predictions.append({"role": "raw", "data": np.array(pred_labels)})
-
             # Multi-head: instances + classification
             if self.separated_class_channel:
                 print("Adapting class channel . . .")
@@ -1114,24 +1029,31 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                 class_channel = new_class_channel
                 class_channel = class_channel.squeeze()
                 del new_class_channel
+                final = np.expand_dims(
+                    np.concatenate(
+                        [
+                            np.expand_dims(pred_labels.squeeze(), -1),
+                            np.expand_dims(class_channel, -1),
+                        ],
+                        axis=-1,
+                    ),
+                    0,
+                )
+                if self.return_prediction:
+                    self._predictions.append({"role": "final", "data": np.array(final)})
                 if self.save_to_disk:
                     save_tif(
-                        np.expand_dims(
-                            np.concatenate(
-                                [
-                                    np.expand_dims(pred_labels.squeeze(), -1),
-                                    np.expand_dims(class_channel, -1),
-                                ],
-                                axis=-1,
-                            ),
-                            0,
-                        ),
+                        final,
                         out_dir,
                         filenames,
                         verbose=self.cfg.TEST.VERBOSE,
                         meta=self.current_sample.get("img_meta"),
                     )
             else:
+                # (1, y, x) in 2D: its first axis stands for the image's
+                labels = np.expand_dims(pred_labels, -1)
+                if self.return_prediction:
+                    self._predictions.append({"role": "final", "data": np.array(labels if self.cfg.PROBLEM.NDIM == "2D" else np.expand_dims(labels, 0))})
                 if self.save_to_disk:
                     save_tif(
                         np.expand_dims(np.expand_dims(pred_labels, -1), 0),
@@ -1179,14 +1101,22 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                 print(f"Its respective image seems to be: {test_file}")
 
                 if test_file.endswith(".zarr") or test_file.endswith(".n5"):
+                    gt_path = self.cfg.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA_GT_PATH
                     if self.cfg.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA:
-                        _, _Y = read_chunked_nested_data(
-                            test_file,
-                            self.cfg.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA_GT_PATH,
-                        )
+                        _, _Y = read_chunked_nested_data(test_file, gt_path)
                     else:
                         _, _Y = read_chunked_data(test_file)
-                    _Y = np.array(_Y).squeeze()
+                    _Y = np.array(_Y)
+                    # OME-Zarr labels: put their channels last as the rest of the GT
+                    gt_axes, gt_info = resolve_axes(
+                        test_file,
+                        self.cfg.DATA.TEST.INPUT_MASK_AXES_ORDER,
+                        data_path=gt_path if self.cfg.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA else "",
+                        use_metadata=not self.cfg.DATA.OME_ZARR.IGNORE_METADATA,
+                    )
+                    if gt_info is not None:
+                        _Y = ensure_3d_shape(_Y, test_file, data_axes_order=gt_axes)
+                    _Y = _Y.squeeze()
                 else:
                     _Y = read_img_as_ndarray(test_file, is_3d=self.cfg.PROBLEM.NDIM == "3D").squeeze()
 
@@ -1237,10 +1167,14 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
             border_crop = list(self.cfg.TEST.EVAL_BORDER_CROP)
             eval_border_crop = (([0] + border_crop) if self.cfg.PROBLEM.NDIM == "2D" else border_crop) if border_crop else []
 
+            # Blacked out (not cropped) so the GT and the TP/FP/FN color map derived from
+            # 'eval_pred_labels' keep the original canvas shape -- matching() already discards
+            # background (label 0) from its stats, so this gives identical matching numbers to a
+            # crop while not shrinking anything that gets saved to disk.
             eval_Y, eval_pred_labels = _Y, pred_labels
             if eval_border_crop:
-                eval_Y = crop_border_numpy(_Y, eval_border_crop, has_channel_axis=False)
-                eval_pred_labels = crop_border_numpy(pred_labels, eval_border_crop, has_channel_axis=False)
+                eval_Y = blackout_border_numpy(_Y, eval_border_crop, has_channel_axis=False)
+                eval_pred_labels = blackout_border_numpy(pred_labels, eval_border_crop, has_channel_axis=False)
 
             results = self._matching_stats_and_report(eval_Y, eval_pred_labels, filenames, suffix="")
 
@@ -1349,6 +1283,7 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                     d_result["sphericities"],
                     d_result["diameters"],
                     d_result["perimeters"],
+                    d_result["elongations"],
                     d_result["comment"],
                     d_result["conditions"],
                 ]
@@ -1362,6 +1297,7 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                     "sphericity",
                     "diameter",
                     "perimeter (surface area)",
+                    "elongation",
                     "comment",
                     "conditions",
                 ]
@@ -1381,7 +1317,7 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                     index=False,
                 )
             # Save only remain instances stats
-            df = df[df["comment"].str.contains("Strange") == False]
+            df = df[df["comment"] != "Removed"]
             os.makedirs(out_dir_post_proc, exist_ok=True)
             if self.save_to_disk:
                 df.to_csv(
@@ -1402,24 +1338,29 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
             # Multi-head: instances + classification
             if self.separated_class_channel:
                 class_channel = np.where(pred_labels > 0, class_channel, 0)  # Adapt changes to post-processed pred_labels
+                post = np.expand_dims(
+                    np.concatenate(
+                        [
+                            np.expand_dims(pred_labels, -1),
+                            np.expand_dims(class_channel, -1),
+                        ],
+                        axis=-1,
+                    ),
+                    0,
+                )
+                if self.return_prediction:
+                    self._predictions.append({"role": "post", "data": np.array(post)})
                 if self.save_to_disk:
                     save_tif(
-                        np.expand_dims(
-                            np.concatenate(
-                                [
-                                    np.expand_dims(pred_labels, -1),
-                                    np.expand_dims(class_channel, -1),
-                                ],
-                                axis=-1,
-                            ),
-                            0,
-                        ),
+                        post,
                         out_dir_post_proc,
                         filenames,
                         verbose=self.cfg.TEST.VERBOSE,
                         meta=self.current_sample.get("img_meta"),
                     )
             else:
+                if self.return_prediction:
+                    self._predictions.append({"role": "post", "data": np.array(np.expand_dims(np.expand_dims(pred_labels, -1), 0))})
                 if self.save_to_disk:
                     save_tif(
                         np.expand_dims(np.expand_dims(pred_labels, -1), 0),
@@ -1451,11 +1392,12 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                 print("Calculating matching stats after post-processing . . .")
                 eval_pred_labels_post = pred_labels
                 if eval_border_crop:
-                    eval_pred_labels_post = crop_border_numpy(pred_labels, eval_border_crop, has_channel_axis=False)
+                    eval_pred_labels_post = blackout_border_numpy(pred_labels, eval_border_crop, has_channel_axis=False)
                 results_post_proc = self._matching_stats_and_report(
                     eval_Y, eval_pred_labels_post, filenames, suffix="_post-proc"
                 )
 
+        self.last_instance_labels = pred_labels
         return results, results_post_proc, results_class, results_class_post_proc
 
     def synapse_seg_process(
@@ -1903,25 +1845,15 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                 if not run_pass_a and not run_merging:
                     return
 
-                save_out_tif = self.cfg.TEST.BY_CHUNKS.SAVE_OUT_TIF
-
                 if run_pass_a:
-                    # Temporarily suppress TIF creation inside the base-class pass.
-                    # The base class would save it after Pass A with un-merged local IDs,
-                    # which is wrong. We create the final TIF ourselves after Pass E.
-                    if save_out_tif:
-                        self.cfg.defrost()
-                        self.cfg.TEST.BY_CHUNKS.SAVE_OUT_TIF = False
-                        self.cfg.freeze()
+                    # The base class would finish the output (TIF, pyramid) after Pass A with un-merged
+                    # local IDs, which is wrong. We finish it ourselves after Pass E.
+                    self.defer_chunked_output_finish = True
 
                     # ---- Pass A: per-chunk instance labelling (base-class loop, all ranks) ----
                     print(f"[Rank {get_rank()} ({os.getpid()})] Pass A: creating per-chunk instance labels . . .")
                     super().after_all_chunk_prediction_workflow_process()
-
-                    if save_out_tif:
-                        self.cfg.defrost()
-                        self.cfg.TEST.BY_CHUNKS.SAVE_OUT_TIF = True
-                        self.cfg.freeze()
+                    self.defer_chunked_output_finish = False
 
                     # Retrieve grid parameters from the generator
                     from biapy.data.generators.chunked_workflow_process_generator import (
@@ -1949,10 +1881,6 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                         f"[Rank {get_rank()} ({os.getpid()})] Pass A skipped ('instance_creation' not in PHASES), "
                         "reusing existing instance label Zarr."
                     )
-                    if "C" not in self.cfg.DATA.TEST.INPUT_IMG_AXES_ORDER:
-                        axes_order = self.cfg.DATA.TEST.INPUT_IMG_AXES_ORDER + "C"
-                    else:
-                        axes_order = self.cfg.DATA.TEST.INPUT_IMG_AXES_ORDER
                     base_filename = os.path.splitext(self.current_sample["X_filename"])[0]
                     zarr_path = os.path.join(
                         self.cfg.PATHS.RESULT_DIR.PER_IMAGE_INSTANCES, base_filename + ".zarr"
@@ -1961,7 +1889,8 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                         raise FileNotFoundError(
                             f"Pass A was skipped but the instance Zarr was not found: {zarr_path}"
                         )
-                    _existing = zarr.open(zarr_path, mode="r", zarr_format=3)
+                    axes_order = self.chunked_output_axes(zarr_path)
+                    _existing = open_array(zarr_path)
                     _, z_dim, _, y_dim, x_dim = order_dimensions(_existing.shape, axes_order)
                     assert isinstance(z_dim, int) and isinstance(y_dim, int) and isinstance(x_dim, int)
                     grid = chunked_tile_grid(
@@ -1972,6 +1901,16 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                     )
                     step_z, step_y, step_x = grid["tile_step"]
                     vols_per_z, vols_per_y, vols_per_x = grid["tiles"]
+                    # The ranks merge different tiles at once: they must not share chunks of the file
+                    chunks = dict(zip(axes_order, _existing.chunks))
+                    if tuple(chunks.get(a, 1) for a in "ZYX") != (step_z, step_y, step_x):
+                        raise ValueError(
+                            f"The chunks of {zarr_path} {tuple(_existing.chunks)} (axes {axes_order}) are not "
+                            f"aligned to the tiles to merge {(step_z, step_y, step_x)} (z, y, x), e.g. because it "
+                            "was created from the saved predictions ('TEST.REUSE_PREDICTIONS'), whose tiles are "
+                            "those of 'DATA.PATCH_SIZE', or with other 'DATA.PATCH_SIZE'/'DATA.TEST.PADDING'. Run "
+                            "the 'instance_creation' phase again ('TEST.BY_CHUNKS.PHASES') before merging."
+                        )
 
                 if not run_merging:
                     return
@@ -1994,7 +1933,7 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
 
                 my_chunk_indices = list(range(rank, total_chunks, world_size))
 
-                zarr_data = zarr.open(zarr_path, mode="r+", zarr_format=3)
+                zarr_data = open_array(zarr_path, mode="r+")
 
                 # ---- Pass B1: collect per-chunk max ID (all ranks, disjoint) ----
                 print(
@@ -2253,27 +2192,8 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
 
                 print(f"[Rank {get_rank()} ({os.getpid()})] Chunk-by-chunk instance merging complete. Result: {zarr_path}")
 
-                # Save TIF of the final merged labels if requested.
-                if save_out_tif:
-                    if self.cfg.SYSTEM.NUM_GPUS > 1 and is_dist_avail_and_initialized():
-                        dist.barrier()
-                    if is_main_process():
-                        if not run_pass_a:
-                            # tgen was not created when skipping Pass A — save directly.
-                            data = np.array(zarr.open(zarr_path, mode="r", zarr_format=3))
-                            data = ensure_3d_shape(data)
-                            out_filename = os.path.splitext(os.path.basename(zarr_path))[0] + ".tif"
-                            if self.save_to_disk:
-                                save_tif(
-                                    np.expand_dims(data, 0),
-                                    self.cfg.PATHS.RESULT_DIR.PER_IMAGE_INSTANCES,
-                                    [out_filename],
-                                    verbose=True,
-                                )
-                        else:
-                            tgen.save_parallel_data_as_tif()
-                    if self.cfg.SYSTEM.NUM_GPUS > 1 and is_dist_avail_and_initialized():
-                        dist.barrier()
+                # Save TIF of the final merged labels if requested, and create the pyramid of the OME-Zarr image
+                self.finish_chunked_output(zarr_path)
 
             else:
                 pass
@@ -2366,11 +2286,11 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                 )
                 # Load H5/Zarr and convert it into numpy array
                 pred_file, pred = read_chunked_data(fpath)
-                pred = np.squeeze(np.array(pred, dtype=self.dtype))
+                pred = ensure_3d_shape(
+                    np.array(pred, dtype=self.dtype), fpath, data_axes_order=self.chunked_output_axes(fpath)
+                )
                 if isinstance(pred_file, h5py.File):
                     pred_file.close()
-
-                pred = ensure_3d_shape(pred, fpath)
 
                 self.after_merge_patches(np.expand_dims(pred, 0))
         else:
@@ -2383,11 +2303,11 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                         self.cfg.PATHS.RESULT_DIR.PER_IMAGE, os.path.splitext(filename)[0] + ".zarr"
                     )
                     pred_file, pred = read_chunked_data(fpath)
-                    pred = np.squeeze(np.array(pred, dtype=self.dtype))
+                    pred = ensure_3d_shape(
+                        np.array(pred, dtype=self.dtype), fpath, data_axes_order=self.chunked_output_axes(fpath)
+                    )
                     if isinstance(pred_file, h5py.File):
                         pred_file.close()
-
-                    pred = ensure_3d_shape(pred, fpath)
 
                     self.after_merge_patches(np.expand_dims(pred, 0))
                     print("TODO: synful support")
@@ -2477,6 +2397,7 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
                                 bin_th=th_global,
                                 resolution=gt_info["resolution"],
                                 channel_to_look_into=1, # post channel
+                                data_axes_order=self.chunked_output_axes(fpath),
                                 ndim=self.dims,
                                 return_drops=True,
                             )
@@ -2857,7 +2778,18 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
         """
         Create instance segmentation ground truth images to train the model based on the ground truth instances provided.
 
-        They will be saved in a separate folder in the root path of the ground truth.
+        Only applies to ``PROBLEM.INSTANCE_SEG.TYPE == "synapses"``: its channel creation
+        (``synapse_channel_creation``) is a whole-file point-annotation rasterization, not a per-patch
+        transform of a label array, so unlike regular instance labels it has no online-generation
+        counterpart in ``PairBaseDataGenerator.load_sample`` -- the created channels are still cached
+        to a separate folder in the root path of the ground truth, and ``DATA.<SPLIT>.GT_PATH`` is
+        repointed at it, exactly as before.
+
+        For regular instance labels, nothing is prepared or cached here anymore: the data generator
+        builds the target channel stack on the fly, per patch, from the raw instance-label files (see
+        ``PairBaseDataGenerator.load_sample``), so ``DATA.<SPLIT>.GT_PATH`` stays pointed at the
+        user's original label folder for the whole run. Only a small debug preview of the configured
+        channels is written (see ``_preview_instance_channels``).
         """
         original_test_path, original_test_mask_path = None, None
         train_channel_mask_dir = self.cfg.DATA.TRAIN.INSTANCE_CHANNELS_MASK_DIR
@@ -2867,7 +2799,12 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
         if not self.cfg.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA:
             test_instance_mask_dir = self.cfg.DATA.TEST.GT_PATH
         else:
-            test_instance_mask_dir = self.cfg.DATA.TEST.PATH            
+            test_instance_mask_dir = self.cfg.DATA.TEST.PATH
+
+        if self.cfg.PROBLEM.INSTANCE_SEG.TYPE != "synapses":
+            if is_main_process():
+                self._preview_instance_channels()
+            return self.cfg.DATA.TEST.PATH, test_instance_mask_dir
 
         opts = []
         print("###########################")
@@ -2891,9 +2828,8 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
             # Change the value of DATA.TRAIN.INPUT_MASK_AXES_ORDER as we have created the instance mask and maybe the user doesn't
             # know the data order that is created.
             if self.cfg.DATA.TRAIN.INPUT_ZARR_MULTIPLE_DATA:
-                out_data_order = self.cfg.DATA.TRAIN.INPUT_IMG_AXES_ORDER
-                if "C" not in self.cfg.DATA.TRAIN.INPUT_IMG_AXES_ORDER:
-                    out_data_order += "C"
+                # The masks are created with the axes of the labels ordered as OME-Zarr requires
+                out_data_order = ngff_axes_order(self.cfg.DATA.TRAIN.INPUT_IMG_AXES_ORDER)
                 print(
                     "DATA.TRAIN.INPUT_MASK_AXES_ORDER changed from {} to {}".format(
                         self.cfg.DATA.TRAIN.INPUT_MASK_AXES_ORDER, out_data_order
@@ -2918,9 +2854,8 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
             # Change the value of DATA.VAL.INPUT_MASK_AXES_ORDER as we have created the instance mask and maybe the user doesn't
             # know the data order that is created.
             if self.cfg.DATA.VAL.INPUT_ZARR_MULTIPLE_DATA:
-                out_data_order = self.cfg.DATA.VAL.INPUT_IMG_AXES_ORDER
-                if "C" not in self.cfg.DATA.VAL.INPUT_IMG_AXES_ORDER:
-                    out_data_order += "C"
+                # The masks are created with the axes of the labels ordered as OME-Zarr requires
+                out_data_order = ngff_axes_order(self.cfg.DATA.VAL.INPUT_IMG_AXES_ORDER)
                 print(
                     "DATA.VAL.INPUT_MASK_AXES_ORDER changed from {} to {}".format(
                         self.cfg.DATA.VAL.INPUT_MASK_AXES_ORDER, out_data_order
@@ -2946,9 +2881,8 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
             # Change the value of DATA.TEST.INPUT_MASK_AXES_ORDER as we have created the instance mask and maybe the user doesn't
             # know the data order that is created.
             if self.cfg.DATA.TEST.INPUT_ZARR_MULTIPLE_DATA:
-                out_data_order = self.cfg.DATA.TEST.INPUT_IMG_AXES_ORDER
-                if "C" not in self.cfg.DATA.TEST.INPUT_IMG_AXES_ORDER:
-                    out_data_order += "C"
+                # The masks are created with the axes of the labels ordered as OME-Zarr requires
+                out_data_order = ngff_axes_order(self.cfg.DATA.TEST.INPUT_IMG_AXES_ORDER)
                 print(
                     "DATA.TEST.INPUT_MASK_AXES_ORDER changed from {} to {}".format(
                         self.cfg.DATA.TEST.INPUT_MASK_AXES_ORDER, out_data_order
@@ -2995,6 +2929,75 @@ class Instance_Segmentation_Workflow(CellposeTestPhaseMixin, Base_Workflow):
         self.cfg.merge_from_list(opts)
 
         return original_test_path, original_test_mask_path
+
+    def _preview_instance_channels(self):
+        """
+        Write a one-off debug preview of the configured instance-seg channels to
+        ``PATHS.<SPLIT>_INSTANCE_CHANNELS_CHECK``, so users can sanity-check ``DATA_CHANNELS`` without
+        the channels ever being cached alongside the ground truth. Best-effort: silently skipped for
+        Zarr/H5/co-located (``INPUT_ZARR_MULTIPLE_DATA``) ground truth, where building a preview would
+        need the same chunked-read machinery as the real (per-patch, in-generator) channel expansion;
+        it's purely a convenience check, not required for training/inference to work.
+
+        Only a ``DATA.PATCH_SIZE`` crop (centered on a foreground voxel) of the first ground truth file is
+        previewed, as some channels (e.g. ``Dn``) are computed per instance over the whole volume and
+        would take hours on large images. Must be called only from the main process.
+        """
+        cfg = self.cfg
+        mode = list(cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS)
+        extra_opts = dict(cfg.PROBLEM.INSTANCE_SEG.DATA_CHANNELS_EXTRA_OPTS[0])
+
+        splits = []
+        if cfg.TRAIN.ENABLE or cfg.DATA.TEST.USE_VAL_AS_TEST:
+            splits.append("TRAIN")
+        if cfg.TRAIN.ENABLE and not cfg.DATA.VAL.FROM_TRAIN:
+            splits.append("VAL")
+        if cfg.TEST.ENABLE and not cfg.DATA.TEST.USE_VAL_AS_TEST and cfg.DATA.TEST.LOAD_GT:
+            splits.append("TEST")
+
+        for tag in splits:
+            data_cfg = getattr(cfg.DATA, tag)
+            if data_cfg.INPUT_ZARR_MULTIPLE_DATA:
+                continue
+            try:
+                gt_file = next(os_walk_clean(data_cfg.GT_PATH))[2][0]
+                img_path = os.path.join(data_cfg.GT_PATH, gt_file)
+                img = read_img_as_ndarray(img_path, is_3d=(cfg.PROBLEM.NDIM == "3D"))
+            except (StopIteration, IndexError, OSError, ValueError):
+                continue
+            img = self._crop_preview_patch(img)
+            if cfg.DATA.N_CLASSES > 2:
+                if img.shape[-1] != 2:
+                    continue
+                img = np.expand_dims(img[..., 0], -1)
+            elif img.shape[-1] != 1:
+                continue
+            labels_into_channels(
+                img,
+                mode=mode,
+                channel_extra_opts=extra_opts,
+                save_dir=getattr(cfg.PATHS, tag + "_INSTANCE_CHANNELS_CHECK"),
+            )
+
+    def _crop_preview_patch(self, img: NDArray) -> NDArray:
+        """
+        Crop a ``DATA.PATCH_SIZE`` region from ``img`` (``(y, x, c)`` or ``(z, y, x, c)``), centered on a
+        foreground voxel when there is one (found on a strided view to keep it cheap), else on the image center.
+        """
+        patch_shape = self.cfg.DATA.PATCH_SIZE[:-1]
+        spatial_shape = img.shape[:-1]
+        stride = 4
+        sub = img[(slice(None, None, stride),) * len(spatial_shape) + (0,)]
+        nz = np.flatnonzero(sub)
+        if nz.size > 0:
+            center = [int(c) * stride for c in np.unravel_index(nz[nz.size // 2], sub.shape)]
+        else:
+            center = [s // 2 for s in spatial_shape]
+        slices = []
+        for c, p, s in zip(center, patch_shape, spatial_shape):
+            start = int(np.clip(c - p // 2, 0, max(s - p, 0)))
+            slices.append(slice(start, start + p))
+        return img[tuple(slices)]
 
     def torchvision_model_call(self, in_img: torch.Tensor, is_train: bool = False) -> torch.Tensor | None:
         """

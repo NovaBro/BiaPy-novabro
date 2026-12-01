@@ -18,13 +18,17 @@ from biapy.data.data_3D_manipulation import read_chunked_data
 from biapy.data.dataset import PatchCoords
 from biapy.engine.base_workflow import Base_Workflow
 from biapy.data.data_manipulation import check_masks, save_tif
-from biapy.utils.misc import to_pytorch_format, to_numpy_format, crop_border_tensor, MetricLogger
+from biapy.utils.misc import to_pytorch_format, to_numpy_format, crop_border_tensor, MetricLogger, build_preview_spec
 from biapy.engine.metrics import (
-    jaccard_index,
+    segmentation_metric,
+    normalize_seg_metric_names,
+    SEG_METRIC_DISPLAY_NAMES,
     CrossEntropyLoss_wrapper,
     DiceCELoss,
     DiceLoss,
     ContrastCELoss,
+    CLDiceComponentPenaltyLoss,
+    WeightedCompositeLoss,
 )
 
 
@@ -161,47 +165,45 @@ class Semantic_Segmentation_Workflow(Base_Workflow):
         self.train_metrics = []
         self.train_metric_names = []
         self.train_metric_best = []
-        for metric in list(set(self.cfg.TRAIN.METRICS)):
-            if metric in ["iou", "jaccard_index"]:
-                self.train_metrics.append(
-                    jaccard_index(
-                        num_classes=self.cfg.DATA.N_CLASSES,
-                        device=self.device,
-                        model_source=self.cfg.MODEL.SOURCE,
-                        ndim=self.dims,
-                        ignore_index=self.cfg.LOSS.IGNORE_INDEX,
-                    )
+        for metric in normalize_seg_metric_names(self.cfg.TRAIN.METRICS):
+            self.train_metrics.append(
+                segmentation_metric(
+                    num_classes=self.cfg.DATA.N_CLASSES,
+                    device=self.device,
+                    metric=metric,
+                    model_source=self.cfg.MODEL.SOURCE,
+                    ndim=self.dims,
+                    ignore_index=self.cfg.LOSS.IGNORE_INDEX,
                 )
-                self.train_metric_names.append("IoU")
-                self.train_metric_best.append("max")
+            )
+            self.train_metric_names.append(SEG_METRIC_DISPLAY_NAMES[metric])
+            self.train_metric_best.append("max")
 
         self.test_metrics = []
         self.test_metric_names = []
-        for metric in list(set(self.cfg.TEST.METRICS)):
-            if metric in ["iou", "jaccard_index"]:
-                self.test_metrics.append(
-                    jaccard_index(
-                        num_classes=self.cfg.DATA.N_CLASSES,
-                        device=self.test_device,
-                        model_source=self.cfg.MODEL.SOURCE,
-                        ndim=self.dims,
-                        ignore_index=self.cfg.LOSS.IGNORE_INDEX,
-                    )
+        for metric in normalize_seg_metric_names(self.cfg.TEST.METRICS):
+            self.test_metrics.append(
+                segmentation_metric(
+                    num_classes=self.cfg.DATA.N_CLASSES,
+                    device=self.test_device,
+                    metric=metric,
+                    model_source=self.cfg.MODEL.SOURCE,
+                    ndim=self.dims,
+                    ignore_index=self.cfg.LOSS.IGNORE_INDEX,
                 )
-                self.test_metric_names.append("IoU")
-
-        if self.cfg.LOSS.TYPE == "CE":
-            semantic_loss = CrossEntropyLoss_wrapper(
-                num_classes=self.cfg.DATA.N_CLASSES,
-                ndim=self.dims,
-                class_rebalance=self.cfg.LOSS.CLASS_REBALANCE,
-                class_weights=self.cfg.LOSS.CLASS_WEIGHTS,
-                ignore_index=self.cfg.LOSS.IGNORE_INDEX,
-                device=self.device,
             )
-        elif self.cfg.LOSS.TYPE == "DICE":
-            semantic_loss = DiceLoss()
-        elif self.cfg.LOSS.TYPE == "W_CE_DICE":
+            self.test_metric_names.append(SEG_METRIC_DISPLAY_NAMES[metric])
+
+        names = [str(n).upper() for n in self.cfg.LOSS.TYPE]
+        weights = list(self.cfg.LOSS.WEIGHTS)
+        assert len(names) == len(weights), (
+            f"'LOSS.TYPE' and 'LOSS.WEIGHTS' must have the same length, got {len(names)} vs {len(weights)}"
+        )
+        by_name = dict(zip(names, weights))
+        cldice_w = by_name.pop("CLDICE", 0.0)
+        names = [n for n in names if n != "CLDICE"]
+        if set(names) == {"DICE", "CE"}:
+            # Fused DiceCELoss, not decomposed: shares softmax/rebalancing/ignore_index across both terms.
             semantic_loss = DiceCELoss(
                 num_classes=self.cfg.DATA.N_CLASSES,
                 ndim=self.dims,
@@ -211,10 +213,30 @@ class Semantic_Segmentation_Workflow(Base_Workflow):
                 class_rebalance=self.cfg.LOSS.CLASS_REBALANCE,
                 ignore_index=self.cfg.LOSS.IGNORE_INDEX,
                 class_weights=self.cfg.LOSS.CLASS_WEIGHTS,
-                w_dice=self.cfg.LOSS.WEIGHTS[0],
-                w_ce=self.cfg.LOSS.WEIGHTS[1],
+                w_dice=by_name["DICE"],
+                w_ce=by_name["CE"],
                 device=self.device,
             )
+        elif names == ["CE"]:
+            semantic_loss = CrossEntropyLoss_wrapper(
+                num_classes=self.cfg.DATA.N_CLASSES,
+                ndim=self.dims,
+                class_rebalance=self.cfg.LOSS.CLASS_REBALANCE,
+                class_weights=self.cfg.LOSS.CLASS_WEIGHTS,
+                ignore_index=self.cfg.LOSS.IGNORE_INDEX,
+                device=self.device,
+            )
+        elif names == ["DICE"]:
+            semantic_loss = DiceLoss()
+        else:
+            raise ValueError(
+                f"LOSS.TYPE {self.cfg.LOSS.TYPE} not supported for SEMANTIC_SEG; options: ['CE'], "
+                "['DICE'], or ['DICE', 'CE'] together, optionally plus 'CLDICE'"
+            )
+        if cldice_w > 0:
+            ignore_index = None if self.cfg.LOSS.IGNORE_INDEX == -1 else self.cfg.LOSS.IGNORE_INDEX
+            cldice = CLDiceComponentPenaltyLoss(component_weight=0.0, ignore_index=ignore_index, semantic=True)
+            semantic_loss = WeightedCompositeLoss([(1.0, semantic_loss), (cldice_w, cldice)])
 
         if self.cfg.LOSS.CONTRAST.ENABLE: 
             self.loss = ContrastCELoss(
@@ -392,6 +414,17 @@ class Semantic_Segmentation_Workflow(Base_Workflow):
                     metric_logger.meters[list_names_to_use[i]].update(val)
         return out_metrics
 
+    def _train_pred_preview_spec(self, n_input: int, n_gt: Optional[int], n_pred: int) -> Dict[str, List[Dict]]:
+        """Prediction as one label map (argmax) and GT as labels; binary problems in gray [0, 1]."""
+        pred = build_preview_spec(n_pred, "argmax", value_ranges=self._train_pred_value_ranges(n_pred))
+        gt: List[Dict] = []
+        if n_gt:
+            if n_gt == 1 and self.cfg.DATA.N_CLASSES <= 2:
+                gt = build_preview_spec(1, "split", value_ranges=[(0.0, 1.0)])
+            else:
+                gt = build_preview_spec(n_gt, "argmax" if n_gt > 1 else "labels")
+        return {"input": build_preview_spec(n_input, "composite"), "gt": gt, "pred": pred}
+
     def prepare_targets(self, targets, batch):
         """
         Prepare the targets for the loss calculation.
@@ -431,6 +464,8 @@ class Semantic_Segmentation_Workflow(Base_Workflow):
         else:
             _type = np.uint8 if self.cfg.DATA.N_CLASSES < 255 else np.uint16
             pred = np.expand_dims(np.argmax(pred, -1), -1).astype(_type)
+        if self.return_prediction:
+            self._predictions.append({"role": "final", "data": np.array(pred)})
 
         if self.save_to_disk:
             save_tif(
@@ -457,6 +492,8 @@ class Semantic_Segmentation_Workflow(Base_Workflow):
         else:
             _type = np.uint8 if self.cfg.DATA.N_CLASSES < 255 else np.uint16
             pred = np.expand_dims(np.argmax(pred, -1), -1).astype(_type)
+        if self.return_prediction:
+            self._predictions.append({"role": "final", "data": np.array(pred)})
 
         # Save simple binarization of predictions
         if self.save_to_disk:

@@ -17,7 +17,7 @@ from torchmetrics.image import PeakSignalNoiseRatio, StructuralSimilarityIndexMe
 from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 from torchmetrics.image.fid import FrechetInceptionDistance
 from torchmetrics.image.inception import InceptionScore
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 from numpy.typing import NDArray
 
 
@@ -32,8 +32,9 @@ from biapy.data.data_3D_manipulation import (
 from biapy.data.data_manipulation import save_tif
 from biapy.utils.misc import to_pytorch_format, crop_border_tensor, MetricLogger
 from biapy.engine.base_workflow import Base_Workflow
-from biapy.engine.metrics import SSIM_loss, W_MAE_SSIM_loss, W_MSE_SSIM_loss, loss_encapsulation
+from biapy.engine.metrics import loss_encapsulation, continuous_image_loss_registry, resolve_weighted_composite_loss
 from biapy.data.norm import undo_image_norm
+from biapy.data.pre_processing import resize_images
 
 class Super_resolution_Workflow(Base_Workflow):
     """
@@ -127,6 +128,10 @@ class Super_resolution_Workflow(Base_Workflow):
 
         super().define_activations_and_channels()
 
+    def _train_pred_preview_spec(self, n_input: int, n_gt: Optional[int], n_pred: int) -> Dict[str, List[Dict]]:
+        """Composite images."""
+        return self._composite_preview_spec(n_input, n_gt, n_pred)
+
     def define_metrics(self):
         """
         Define the metrics to be used during training and test.
@@ -218,26 +223,13 @@ class Super_resolution_Workflow(Base_Workflow):
                 )
                 self.test_metric_names.append("LPIPS")
 
-            if self.cfg.LOSS.TYPE == "MSE":
-                self.loss = loss_encapsulation(torch.nn.MSELoss().to(self.device))
-            elif self.cfg.LOSS.TYPE == "MAE":
-                self.loss = loss_encapsulation(torch.nn.L1Loss().to(self.device))
-            elif self.cfg.LOSS.TYPE == "SSIM":
-                self.loss = SSIM_loss(data_range=data_range, device=self.device)
-            elif self.cfg.LOSS.TYPE == "W_MAE_SSIM":
-                self.loss = W_MAE_SSIM_loss(
-                    data_range=data_range,
-                    device=self.device,
-                    w_mae=self.cfg.LOSS.WEIGHTS[0],
-                    w_ssim=self.cfg.LOSS.WEIGHTS[1],
-                )
-            elif self.cfg.LOSS.TYPE == "W_MSE_SSIM":
-                self.loss = W_MSE_SSIM_loss(
-                    data_range=data_range,
-                    device=self.device,
-                    w_mse=self.cfg.LOSS.WEIGHTS[0],
-                    w_ssim=self.cfg.LOSS.WEIGHTS[1],
-                )
+        # (moved out of the TEST.METRICS loop above -- it doesn't depend on the loop variable, and
+        # being nested inside it meant the loss was never set at all when TEST.METRICS was empty)
+        registry = continuous_image_loss_registry(self.device)
+        composite = resolve_weighted_composite_loss(
+            self.cfg.LOSS.TYPE, self.cfg.LOSS.WEIGHTS, registry, "SUPER_RESOLUTION"
+        )
+        self.loss = loss_encapsulation(composite)
 
         super().define_metrics()
 
@@ -388,7 +380,8 @@ class Super_resolution_Workflow(Base_Workflow):
                     val = val.item() if not torch.isnan(val) else 0  # type: ignore
                     out_metrics[m_name_real] = val
 
-                if metric_logger:
+                # Skip non-finite values (e.g. PSNR on a constant target) so they don't poison the mean.
+                if metric_logger and math.isfinite(val):
                     metric_logger.meters[m_name_real].update(val)
 
         return out_metrics
@@ -399,6 +392,11 @@ class Super_resolution_Workflow(Base_Workflow):
         # Skip processing image
         if "discard" in self.current_sample and self.current_sample["discard"]:
             return True
+
+        # Keep native GT aside until the metrics.
+        native_Y = None
+        if self.cfg.DATA.PREPROCESS.TEST and "rescaled_shape" in self.current_sample:
+            native_Y, self.current_sample["Y"] = self.current_sample["Y"], None
 
         if self.cfg.PROBLEM.NDIM == "2D":
             original_data_shape = (
@@ -469,7 +467,10 @@ class Super_resolution_Workflow(Base_Workflow):
                 pred = np.expand_dims(pred, 0)
 
         if self.cfg.DATA.REFLECT_TO_COMPLETE_SHAPE:
-            reflected_orig_shape = (1,) + self.current_sample["reflected_orig_shape"]
+            _orig_shape = self.current_sample["reflected_orig_shape"]
+            _upscaling = self.cfg.PROBLEM.SUPER_RESOLUTION.UPSCALING
+            _spatial = tuple(_orig_shape[i] * _upscaling[i] for i in range(len(_upscaling)))
+            reflected_orig_shape = (1,) + _spatial + _orig_shape[len(_upscaling) :]
             if reflected_orig_shape != pred.shape:
                 if self.cfg.PROBLEM.NDIM == "2D":
                     pred = pred[:, -reflected_orig_shape[1] :, -reflected_orig_shape[2] :]  # type: ignore
@@ -491,6 +492,27 @@ class Super_resolution_Workflow(Base_Workflow):
                             -reflected_orig_shape[2] :,
                             -reflected_orig_shape[3] :,
                         ]
+
+        # Resize prediction to the native HR GT shape.
+        if self.cfg.DATA.PREPROCESS.TEST and "rescaled_shape" in self.current_sample:
+            self.current_sample["Y"] = native_Y
+            if native_Y is not None:
+                native_hr_spatial = tuple(native_Y.shape[1:-1])
+            else:
+                upscaling = self.cfg.PROBLEM.SUPER_RESOLUTION.UPSCALING
+                native_hr_spatial = tuple(
+                    int(round(s * upscaling[i])) for i, s in enumerate(self.current_sample["rescaled_shape"][:-1])
+                )
+            pred = resize_images(
+                [pred],
+                output_shape=(1,) + native_hr_spatial + (pred.shape[-1],),
+                order=self.cfg.DATA.PREPROCESS.RESIZE.ORDER,
+                mode=self.cfg.DATA.PREPROCESS.RESIZE.MODE,
+                cval=self.cfg.DATA.PREPROCESS.RESIZE.CVAL,
+                clip=self.cfg.DATA.PREPROCESS.RESIZE.CLIP,
+                preserve_range=self.cfg.DATA.PREPROCESS.RESIZE.PRESERVE_RANGE,
+                anti_aliasing=self.cfg.DATA.PREPROCESS.RESIZE.ANTI_ALIASING,
+            )[0]
 
         # Undo normalization
         pred = undo_image_norm(pred, self.current_sample["X_norm"])
@@ -519,6 +541,11 @@ class Super_resolution_Workflow(Base_Workflow):
             if self.current_sample["Y"].dtype == np.dtype("uint16"):
                 self.current_sample["Y"] = self.current_sample["Y"].astype(np.float32)
 
+            if pred.shape[:-1] != self.current_sample["Y"].shape[:-1]:
+                raise ValueError(
+                    f"Prediction shape {pred.shape} does not match GT shape {self.current_sample['Y'].shape} "
+                    f"for '{self.current_sample['X_filename']}'"
+                )
             metric_values = self.metric_calculation(output=pred, targets=self.current_sample["Y"], train=False)
             for metric in metric_values:
                 if str(metric).lower() not in self.stats["merge_patches"]:

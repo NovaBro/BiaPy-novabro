@@ -17,7 +17,7 @@ from torchmetrics.image import PeakSignalNoiseRatio, StructuralSimilarityIndexMe
 from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 from torchmetrics.image.fid import FrechetInceptionDistance
 from torchmetrics.image.inception import InceptionScore
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 from numpy.typing import NDArray
 
 
@@ -42,10 +42,11 @@ from biapy.utils.misc import (
     is_dist_avail_and_initialized,
     MetricLogger,
     os_walk_clean,
+    build_preview_spec,
 )
 from biapy.engine.base_workflow import Base_Workflow
-from biapy.data.pre_processing import create_ssl_source_data_masks
-from biapy.engine.metrics import SSIM_loss, W_MAE_SSIM_loss, W_MSE_SSIM_loss, loss_encapsulation
+from biapy.data.pre_processing import create_ssl_source_data_masks, resize_images
+from biapy.engine.metrics import loss_encapsulation, continuous_image_loss_registry, resolve_weighted_composite_loss
 from biapy.data.norm import undo_image_norm
 
 class Self_supervised_Workflow(Base_Workflow):
@@ -146,6 +147,34 @@ class Self_supervised_Workflow(Base_Workflow):
 
         super().define_activations_and_channels()
 
+    def _train_pred_preview_spec(self, n_input: int, n_gt: Optional[int], n_pred: int) -> Dict[str, List[Dict]]:
+        """Composite images. With masking: reconstruction and masked input (see _train_pred_raw_to_numpy)."""
+        if not self._is_masking() or n_pred != 2 * n_input:
+            return self._composite_preview_spec(n_input, n_gt, n_pred)
+        spec = self._composite_preview_spec(n_input, n_gt, n_input)
+        for p in spec["pred"]:
+            p["title"] = "reconstruction"
+        masked = build_preview_spec(n_input, "composite", name="masked input")
+        for p in masked:
+            p["title"], p["key"] = "masked input", "masked input"
+            p["channels"] = [c + n_input for c in p["channels"]]
+        spec["pred"] += masked
+        return spec
+
+    def _is_masking(self) -> bool:
+        return self.cfg.PROBLEM.SELF_SUPERVISED.PRETEXT_TASK.lower() == "masking"
+
+    def _train_pred_raw_to_numpy(self, pred_raw) -> Optional[NDArray]:
+        """MAE outputs patch tokens: return the unpatchified reconstruction plus the masked input as extra channels."""
+        if not (self._is_masking() and isinstance(pred_raw, dict) and "mask" in pred_raw):
+            return super()._train_pred_raw_to_numpy(pred_raw)
+        mae = self.model_without_ddp
+        recon = mae.unpatchify(pred_raw["pred"])
+        mask = pred_raw["mask"].unsqueeze(-1).repeat(1, 1, pred_raw["pred"].shape[-1])
+        mask = mae.unpatchify(mask)  # 1: masked, 0: visible
+        x = to_pytorch_format(self._train_pred_sample_batch, self.axes_order, self.device)
+        return to_numpy_format(torch.cat([recon, x * (1 - mask)], dim=1), self.axes_order_back)
+
     def define_metrics(self):
         """
         Define the metrics to be used in the workflow.
@@ -241,26 +270,11 @@ class Self_supervised_Workflow(Base_Workflow):
             print("Overriding 'LOSS.TYPE' to set it to MSE loss (masking patches)")
             self.loss = self.MaskedAutoencoderViT_loss_wrapper
         else:
-            if self.cfg.LOSS.TYPE == "MSE":
-                self.loss = loss_encapsulation(torch.nn.MSELoss().to(self.device))
-            elif self.cfg.LOSS.TYPE == "MAE":
-                self.loss = loss_encapsulation(torch.nn.L1Loss().to(self.device))
-            elif self.cfg.LOSS.TYPE == "SSIM":
-                self.loss = SSIM_loss(data_range=data_range, device=self.device)
-            elif self.cfg.LOSS.TYPE == "W_MAE_SSIM":
-                self.loss = W_MAE_SSIM_loss(
-                    data_range=data_range,
-                    device=self.device,
-                    w_mae=self.cfg.LOSS.WEIGHTS[0],
-                    w_ssim=self.cfg.LOSS.WEIGHTS[1],
-                )
-            elif self.cfg.LOSS.TYPE == "W_MSE_SSIM":
-                self.loss = W_MSE_SSIM_loss(
-                    data_range=data_range,
-                    device=self.device,
-                    w_mse=self.cfg.LOSS.WEIGHTS[0],
-                    w_ssim=self.cfg.LOSS.WEIGHTS[1],
-                )
+            registry = continuous_image_loss_registry(self.device)
+            composite = resolve_weighted_composite_loss(
+                self.cfg.LOSS.TYPE, self.cfg.LOSS.WEIGHTS, registry, "SELF_SUPERVISED"
+            )
+            self.loss = loss_encapsulation(composite)
 
         super().define_metrics()
 
@@ -423,7 +437,8 @@ class Self_supervised_Workflow(Base_Workflow):
                     val = val.item() if not torch.isnan(val) else 0  # type: ignore
                     out_metrics[m_name_real] = val
 
-                if metric_logger:
+                # Skip non-finite values (e.g. PSNR on a constant target) so they don't poison the mean.
+                if metric_logger and math.isfinite(val):
                     metric_logger.meters[m_name_real].update(val)
 
         return out_metrics
@@ -459,6 +474,11 @@ class Self_supervised_Workflow(Base_Workflow):
             return True
 
         original_data_shape = self.current_sample["X"].shape
+
+        # Keep native GT aside until the metrics.
+        native_Y = None
+        if self.cfg.DATA.PREPROCESS.TEST and "rescaled_shape" in self.current_sample:
+            native_Y, self.current_sample["Y"] = self.current_sample["Y"], None
 
         # Crop if necessary
         if self.current_sample["X"].shape[1:-1] != self.cfg.DATA.PATCH_SIZE[:-1]:
@@ -627,12 +647,40 @@ class Self_supervised_Workflow(Base_Workflow):
                             -reflected_orig_shape[3] :,
                         ]  # type: ignore
 
+        # Resize prediction to the native GT shape.
+        if self.cfg.DATA.PREPROCESS.TEST and "rescaled_shape" in self.current_sample:
+            self.current_sample["Y"] = native_Y
+            native_shape = native_Y.shape[1:-1] if native_Y is not None else self.current_sample["rescaled_shape"][:-1]
+            rescaled_shape = (1,) + tuple(native_shape) + (pred.shape[-1],)
+            _resize_kwargs = dict(
+                order=self.cfg.DATA.PREPROCESS.RESIZE.ORDER,
+                mode=self.cfg.DATA.PREPROCESS.RESIZE.MODE,
+                cval=self.cfg.DATA.PREPROCESS.RESIZE.CVAL,
+                clip=self.cfg.DATA.PREPROCESS.RESIZE.CLIP,
+                preserve_range=self.cfg.DATA.PREPROCESS.RESIZE.PRESERVE_RANGE,
+                anti_aliasing=self.cfg.DATA.PREPROCESS.RESIZE.ANTI_ALIASING,
+            )
+            pred = resize_images([pred], output_shape=rescaled_shape, **_resize_kwargs)[0]
+            if self.cfg.PROBLEM.SELF_SUPERVISED.PRETEXT_TASK == "masking":
+                pred_mask = resize_images(
+                    [pred_mask],
+                    output_shape=rescaled_shape[:-1] + (pred_mask.shape[-1],),
+                    **_resize_kwargs,
+                )[0]
+                pred_visi = resize_images(
+                    [pred_visi],
+                    output_shape=rescaled_shape[:-1] + (pred_visi.shape[-1],),
+                    **_resize_kwargs,
+                )[0]
+
         # Undo normalization
         pred = undo_image_norm(pred, self.current_sample["X_norm"])
         assert isinstance(pred, np.ndarray)
+        if self.return_prediction:
+            self._predictions.append({"role": "raw", "data": np.array(pred)})
 
         # Save image
-        if self.cfg.PATHS.RESULT_DIR.PER_IMAGE != "" and self.cfg.TEST.SAVE_MODEL_RAW_OUTPUT:
+        if self.cfg.PATHS.RESULT_DIR.PER_IMAGE != "" and self.cfg.TEST.SAVE_MODEL_RAW_OUTPUT and self.save_to_disk:
             fname, fext = os.path.splitext(self.current_sample["X_filename"])
             save_tif(
                 pred,
@@ -666,6 +714,11 @@ class Self_supervised_Workflow(Base_Workflow):
             if self.current_sample["Y"].dtype == np.dtype("uint16"):
                 self.current_sample["Y"] = self.current_sample["Y"].astype(np.float32)
 
+            if pred.shape[:-1] != self.current_sample["Y"].shape[:-1]:
+                raise ValueError(
+                    f"Prediction shape {pred.shape} does not match GT shape {self.current_sample['Y'].shape} "
+                    f"for '{self.current_sample['X_filename']}'"
+                )
             metric_values = self.metric_calculation(output=pred, targets=self.current_sample["Y"], train=False)
             for metric in metric_values:
                 if str(metric).lower() not in self.stats["merge_patches"]:
